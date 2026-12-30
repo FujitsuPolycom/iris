@@ -86,12 +86,41 @@ Backends may be specified as `http://host:port[,weight=W]` (auto-named `backend-
 | `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses` | Prefix-aware / Soft-PD routed inference with alias rewriting, zero-copy SSE streaming, and `x-iris-backend` / `x-iris-reason` headers |
 | `* /v1/*` | Routed pass-through to the optimal healthy backend (with alias rewriting on `POST`) |
 
+## Live Dashboard (`iris top`)
+
+Built into the default `tui` feature (enabled by default; disable with `--no-default-features` for the lean 11-crate server-only build), `iris top` renders a live, colorful Iris Prism terminal dashboard polling `GET /status` over the existing `hyper` HTTP/1.1 client (no TLS/reqwest bloat, compatible with `v0.1.0` and `v0.2.0+` routers):
+
+```bash
+# Live interactive dashboard (defaults to http://127.0.0.1:8052, 250 ms refresh)
+iris top http://192.0.2.10:8055
+
+# Single colorful ANSI frame directly to stdout (great for SSH/CI/scripts)
+iris top http://192.0.2.10:8055 --once
+
+# Plain monochrome frame (also honors NO_COLOR)
+iris top http://192.0.2.10:8055 --once --no-color
+```
+
+| Option / Hotkey | Behavior |
+| --- | --- |
+| `[URL]` | Target `iris` URL (`http://host:port`, `http://host:port/`, or `host:port`; default `http://127.0.0.1:8052`) |
+| `--interval-ms <MS>` | Poll interval in milliseconds, clamped to `100..=10000` (default `250`) |
+| `--once` | Fetch one snapshot, print one ANSI frame to stdout without entering alternate screen, and exit |
+| `--no-color` | Disable ANSI colors (also respects `NO_COLOR`) |
+| `q` / `Esc` / `Ctrl-C` | Quit cleanly and restore terminal state |
+| `p` / `Space` | Pause / resume polling |
+| `r` | Reset 60-sample activity sparkline history |
+| `+` / `=` · `-` | Speed up (toward `100 ms`) or slow down (toward `5000 ms`) refresh rate |
+| `f` · `s` | Toggle compact vs. wide backend table (`f`); cycle sort order (`order`/`load`/`weight`/`id`) (`s`) |
+
 ## Build & Test
 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+cargo clippy --no-default-features --all-targets -- -D warnings
 cargo test --release --locked
+cargo test --release --locked --no-default-features
 cargo build --release --locked
 ```
 
@@ -100,4 +129,4 @@ cargo build --release --locked
 - **License**: Apache-2.0
 - **Rust Edition**: `2024` (MSRV `1.88`)
 - **Safety**: `#![forbid(unsafe_code)]` across library and binary crates
-- **Dependencies**: 11 lean, audited direct crates (`blake3`, `bytes`, `clap`, `http`, `http-body`, `http-body-util`, `hyper`, `hyper-util`, `serde`, `serde_json`, `tokio`)
+- **Dependencies**: 11 lean core crates (`blake3`, `bytes`, `clap`, `http`, `http-body`, `http-body-util`, `hyper`, `hyper-util`, `serde`, `serde_json`, `tokio`), plus 2 optional MIT TUI crates (`ratatui`, `crossterm`) gated behind the default `tui` feature (`--no-default-features` compiles with zero TUI dependencies)

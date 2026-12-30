@@ -9,7 +9,7 @@ use http::Request;
 use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
 use crate::router::BackendNode;
@@ -17,11 +17,13 @@ use crate::router::BackendNode;
 pub type HttpClient = Client<HttpConnector, Full<Bytes>>;
 
 /// Backend health state tracked from background `/metrics` & `/v1/models` probes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HealthState {
     Healthy = 0,
     Sleeping = 1,
+    #[default]
+    #[serde(other)]
     Unhealthy = 2,
 }
 
@@ -36,7 +38,8 @@ impl HealthState {
 }
 
 /// Exact verified `flare 0.8.0` Prometheus gauges and counters.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FlareMetrics {
     pub scraped: bool,
     pub active_requests: u64,

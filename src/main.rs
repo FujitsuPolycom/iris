@@ -3,7 +3,9 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use clap::Parser;
+#[cfg(feature = "tui")]
+use clap::{Args, Subcommand};
+use clap::{CommandFactory, Parser};
 use tokio::net::TcpListener;
 
 use iris::prefix::DEFAULT_PREFIX_LRU_ENTRIES;
@@ -16,13 +18,18 @@ use iris::router::{Router, RouterConfig, RoutingPolicy, parse_backend_spec, pars
     version,
     about = "Lean, pure-Rust, HyperFlare-native prefix-aware and Soft-PD load balancer"
 )]
+#[cfg_attr(feature = "tui", command(args_conflicts_with_subcommands = true))]
 struct Cli {
+    #[cfg(feature = "tui")]
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Listen address (host:port).
     #[arg(long, default_value = "0.0.0.0:8050")]
     listen: String,
 
     /// Upstream backend URL (`http://host:port` or `name=http://host:port[,weight=W]`). Repeatable.
-    #[arg(long = "backend", required = true)]
+    #[arg(long = "backend")]
     backends: Vec<String>,
 
     /// Short model alias (`ALIAS=TARGET1[|TARGET2|*][?k1=v1,k2=v2]`) with optional default `core_parameters`. Repeatable.
@@ -66,9 +73,56 @@ struct Cli {
     unhealthy_threshold: u32,
 }
 
+#[cfg(feature = "tui")]
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Live colorful prism terminal dashboard for a running iris instance.
+    Top(TopArgs),
+}
+
+#[cfg(feature = "tui")]
+#[derive(Debug, Args)]
+struct TopArgs {
+    /// Target iris URL (`http://host:port`, `http://host:port/`, or `host:port`).
+    #[arg(default_value = iris::tui::DEFAULT_TOP_URL)]
+    url: String,
+
+    /// Refresh interval in milliseconds (clamped to 100..=10000).
+    #[arg(long, default_value_t = iris::tui::DEFAULT_INTERVAL_MS)]
+    interval_ms: u64,
+
+    /// Fetch one snapshot, render one frame to stdout, and exit.
+    #[arg(long, default_value_t = false)]
+    once: bool,
+
+    /// Disable ANSI colors (also respects NO_COLOR environment variable).
+    #[arg(long, default_value_t = false)]
+    no_color: bool,
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+
+    #[cfg(feature = "tui")]
+    if let Some(Command::Top(top)) = cli.command {
+        let cfg = iris::tui::TopConfig {
+            url: top.url,
+            interval_ms: top.interval_ms,
+            once: top.once,
+            no_color: top.no_color,
+        };
+        return iris::tui::run_top(cfg).await;
+    }
+
+    if cli.backends.is_empty() {
+        let mut cmd = Cli::command();
+        cmd.error(
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "the following required arguments were not provided:\n  --backend <BACKENDS>",
+        )
+        .exit();
+    }
 
     let mut specs = Vec::with_capacity(cli.backends.len());
     for (idx, raw) in cli.backends.iter().enumerate() {
@@ -148,5 +202,83 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_bare_server_flags_without_breaking_changes() {
+        let cli = Cli::try_parse_from([
+            "iris",
+            "--listen",
+            "0.0.0.0:8052",
+            "--backend",
+            "pair0=http://127.0.0.1:8053,weight=5",
+            "--backend",
+            "pair1=http://127.0.0.1:8054,weight=1",
+            "--policy",
+            "soft-pd",
+            "--shared-selene",
+            "--alias",
+            "fast=Model-A|Model-B",
+        ])
+        .expect("server CLI should parse");
+
+        #[cfg(feature = "tui")]
+        assert!(cli.command.is_none());
+        assert_eq!(cli.listen, "0.0.0.0:8052");
+        assert_eq!(cli.backends.len(), 2);
+        assert!(cli.shared_selene);
+        assert_eq!(cli.aliases, vec!["fast=Model-A|Model-B"]);
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn cli_parses_top_subcommand_defaults_and_flags() {
+        let defaults = Cli::try_parse_from(["iris", "top"]).expect("iris top should parse");
+        match defaults.command {
+            Some(Command::Top(top)) => {
+                assert_eq!(top.url, iris::tui::DEFAULT_TOP_URL);
+                assert_eq!(top.interval_ms, iris::tui::DEFAULT_INTERVAL_MS);
+                assert!(!top.once);
+                assert!(!top.no_color);
+            }
+            None => panic!("expected Top subcommand"),
+        }
+
+        let explicit = Cli::try_parse_from([
+            "iris",
+            "top",
+            "http://192.0.2.10:8055",
+            "--interval-ms",
+            "100",
+            "--once",
+            "--no-color",
+        ])
+        .expect("iris top with flags should parse");
+        match explicit.command {
+            Some(Command::Top(top)) => {
+                assert_eq!(top.url, "http://192.0.2.10:8055");
+                assert_eq!(top.interval_ms, 100);
+                assert!(top.once);
+                assert!(top.no_color);
+            }
+            None => panic!("expected Top subcommand"),
+        }
+
+        let bare_host = Cli::try_parse_from(["iris", "top", "192.0.2.10:8055"])
+            .expect("iris top bare host:port should parse");
+        match bare_host.command {
+            Some(Command::Top(top)) => {
+                assert_eq!(
+                    iris::tui::normalize_target_url(&top.url).unwrap(),
+                    "http://192.0.2.10:8055"
+                );
+            }
+            None => panic!("expected Top subcommand"),
+        }
     }
 }
