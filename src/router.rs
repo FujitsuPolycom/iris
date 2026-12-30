@@ -54,11 +54,12 @@ impl RouteReason {
     }
 }
 
-/// Parsed backend specification (`http://host:port` or `name=http://host:port`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Parsed backend specification (`http://host:port` or `name=http://host:port[,weight=W]`).
+#[derive(Debug, Clone, PartialEq)]
 pub struct BackendSpec {
     pub id: String,
     pub url: String,
+    pub weight: f64,
 }
 
 pub fn parse_backend_spec(raw: &str, index: usize) -> Result<BackendSpec, String> {
@@ -66,7 +67,13 @@ pub fn parse_backend_spec(raw: &str, index: usize) -> Result<BackendSpec, String
     if trimmed.is_empty() {
         return Err("empty backend specification".to_owned());
     }
-    let (id, url_raw) = if let Some((name, rest)) = trimmed.split_once('=') {
+
+    let (head, attrs_opt) = match trimmed.split_once(',') {
+        Some((h, a)) => (h.trim(), Some(a)),
+        None => (trimmed, None),
+    };
+
+    let (id, url_raw) = if let Some((name, rest)) = head.split_once('=') {
         if rest.starts_with("http://") || rest.starts_with("https://") {
             let name = name.trim();
             if name.is_empty() {
@@ -74,10 +81,10 @@ pub fn parse_backend_spec(raw: &str, index: usize) -> Result<BackendSpec, String
             }
             (name.to_owned(), rest.trim())
         } else {
-            (format!("backend-{index}"), trimmed)
+            (format!("backend-{index}"), head)
         }
     } else {
-        (format!("backend-{index}"), trimmed)
+        (format!("backend-{index}"), head)
     };
 
     if !(url_raw.starts_with("http://") || url_raw.starts_with("https://")) {
@@ -86,15 +93,90 @@ pub fn parse_backend_spec(raw: &str, index: usize) -> Result<BackendSpec, String
         ));
     }
     let url = url_raw.trim_end_matches('/').to_owned();
-    Ok(BackendSpec { id, url })
+
+    let mut weight = 1.0f64;
+    if let Some(attrs) = attrs_opt {
+        if attrs.trim().is_empty() {
+            return Err(format!("empty backend attributes after ',' in '{raw}'"));
+        }
+        for attr in attrs.split(',') {
+            let attr = attr.trim();
+            if attr.is_empty() {
+                return Err(format!("empty backend attribute in '{raw}'"));
+            }
+            let Some((k_raw, v_raw)) = attr.split_once('=') else {
+                return Err(format!(
+                    "invalid backend attribute '{attr}' in '{raw}': expected key=value"
+                ));
+            };
+            let k = k_raw.trim();
+            let v = v_raw.trim();
+            if k.is_empty() {
+                return Err(format!("empty backend attribute key in '{raw}'"));
+            }
+            if v.is_empty() {
+                return Err(format!(
+                    "empty backend attribute value for '{k}' in '{raw}'"
+                ));
+            }
+            match k {
+                "weight" | "w" => {
+                    let parsed = v.parse::<f64>().map_err(|_| {
+                        format!("invalid weight '{v}' in '{raw}': expected positive finite number")
+                    })?;
+                    if !parsed.is_finite() || parsed <= 0.0 {
+                        return Err(format!(
+                            "invalid weight '{v}' in '{raw}': weight must be finite and > 0"
+                        ));
+                    }
+                    weight = parsed;
+                }
+                _ => {
+                    return Err(format!("unknown backend attribute '{k}' in '{raw}'"));
+                }
+            }
+        }
+    }
+
+    Ok(BackendSpec { id, url, weight })
 }
 
-/// Configured short model alias mapping to a target model name and optional default `core_parameters`.
+/// Configured short model alias mapping to one or more target model names (or wildcard `*`)
+/// and optional default `core_parameters`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ModelAlias {
     pub alias: String,
     pub target_model: String,
+    pub target_models: Vec<String>,
     pub core_parameters: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ModelAlias {
+    pub fn is_wildcard(&self) -> bool {
+        self.target_models.iter().any(|t| t == "*")
+    }
+
+    pub fn is_multi_target(&self) -> bool {
+        self.is_wildcard() || self.target_models.len() > 1
+    }
+
+    /// Resolve the upstream model ID to send to a backend advertising `model_ids`.
+    pub fn resolve_backend_model(&self, model_ids: &[String]) -> Option<String> {
+        if self.is_wildcard() {
+            return model_ids.first().cloned();
+        }
+        for target in &self.target_models {
+            if model_ids.iter().any(|m| m == target) {
+                return Some(target.clone());
+            }
+        }
+        None
+    }
+
+    /// Return `true` when `model_ids` is non-empty and matches this alias.
+    pub fn matches_backend_models(&self, model_ids: &[String]) -> bool {
+        !model_ids.is_empty() && self.resolve_backend_model(model_ids).is_some()
+    }
 }
 
 fn parse_alias_param_value(raw: &str) -> serde_json::Value {
@@ -118,7 +200,7 @@ fn parse_alias_param_value(raw: &str) -> serde_json::Value {
     }
 }
 
-/// Parse a repeatable `--alias <ALIAS>=<TARGET>[?k1=v1,k2=v2]` specification.
+/// Parse a repeatable `--alias <ALIAS>=<TARGET1[|TARGET2|*]>[?k1=v1,k2=v2]` specification.
 pub fn parse_model_alias(raw: &str) -> Result<ModelAlias, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -140,50 +222,156 @@ pub fn parse_model_alias(raw: &str) -> Result<ModelAlias, String> {
     }
 
     let rest = rest_raw.trim();
-    let (target_model, core_parameters) =
-        if let Some((target_raw, query_raw)) = rest.split_once('?') {
-            let target = target_raw.trim();
-            if target.is_empty() {
-                return Err(format!("empty target model in '{raw}'"));
+    let (targets_raw, core_parameters) = if let Some((target_raw, query_raw)) = rest.split_once('?')
+    {
+        let target = target_raw.trim();
+        if target.is_empty() {
+            return Err(format!("empty target model in '{raw}'"));
+        }
+        let query = query_raw.trim();
+        if query.is_empty() {
+            return Err(format!("empty core_parameters query after '?' in '{raw}'"));
+        }
+        let mut params = serde_json::Map::new();
+        for pair in query.split(',') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                return Err(format!("empty core_parameters entry in '{raw}'"));
             }
-            let query = query_raw.trim();
-            if query.is_empty() {
-                return Err(format!("empty core_parameters query after '?' in '{raw}'"));
+            let Some((k_raw, v_raw)) = pair.split_once('=') else {
+                return Err(format!(
+                    "invalid core_parameters entry '{pair}' in '{raw}': expected k=v"
+                ));
+            };
+            let k = k_raw.trim();
+            let v = v_raw.trim();
+            if k.is_empty() {
+                return Err(format!("empty core_parameters key in '{raw}'"));
             }
-            let mut params = serde_json::Map::new();
-            for pair in query.split(',') {
-                let pair = pair.trim();
-                if pair.is_empty() {
-                    return Err(format!("empty core_parameters entry in '{raw}'"));
-                }
-                let Some((k_raw, v_raw)) = pair.split_once('=') else {
-                    return Err(format!(
-                        "invalid core_parameters entry '{pair}' in '{raw}': expected k=v"
-                    ));
-                };
-                let k = k_raw.trim();
-                let v = v_raw.trim();
-                if k.is_empty() {
-                    return Err(format!("empty core_parameters key in '{raw}'"));
-                }
-                if v.is_empty() {
-                    return Err(format!("empty core_parameters value for '{k}' in '{raw}'"));
-                }
-                params.insert(k.to_owned(), parse_alias_param_value(v));
+            if v.is_empty() {
+                return Err(format!("empty core_parameters value for '{k}' in '{raw}'"));
             }
-            (target.to_owned(), params)
-        } else {
-            if rest.is_empty() {
-                return Err(format!("empty target model in '{raw}'"));
-            }
-            (rest.to_owned(), serde_json::Map::new())
-        };
+            params.insert(k.to_owned(), parse_alias_param_value(v));
+        }
+        (target, params)
+    } else {
+        if rest.is_empty() {
+            return Err(format!("empty target model in '{raw}'"));
+        }
+        (rest, serde_json::Map::new())
+    };
+
+    let mut target_models = Vec::new();
+    let mut seen_targets = HashSet::new();
+    for seg in targets_raw.split('|') {
+        let t = seg.trim();
+        if t.is_empty() {
+            return Err(format!("empty target model segment in '{raw}'"));
+        }
+        if seen_targets.insert(t.to_owned()) {
+            target_models.push(t.to_owned());
+        }
+    }
+    if target_models.len() > 1 && target_models.iter().any(|t| t == "*") {
+        return Err(format!(
+            "invalid --alias '{raw}': wildcard '*' cannot be combined with explicit targets"
+        ));
+    }
+    let target_model = target_models[0].clone();
 
     Ok(ModelAlias {
         alias: alias.to_owned(),
         target_model,
+        target_models,
         core_parameters,
     })
+}
+
+fn merge_alias_core_parameters(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    core_parameters: &serde_json::Map<String, serde_json::Value>,
+) {
+    if core_parameters.is_empty() {
+        return;
+    }
+    match obj.get_mut("core_parameters") {
+        Some(serde_json::Value::Object(existing_cp)) => {
+            for (k, v) in core_parameters {
+                existing_cp.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        None | Some(serde_json::Value::Null) => {
+            obj.insert(
+                "core_parameters".to_owned(),
+                serde_json::Value::Object(core_parameters.clone()),
+            );
+        }
+        Some(_) => {}
+    }
+}
+
+/// Prepared alias rewrite state for an incoming POST request.
+pub struct PreparedAliasRequest<'a> {
+    pub alias: &'a ModelAlias,
+    /// Request body with default `core_parameters` merged. For single-target non-wildcard
+    /// aliases, `"model"` is already rewritten to `alias.target_model`. For multi-target
+    /// or wildcard aliases, `"model"` stays `alias.alias` for canonical prefix hashing
+    /// until the target backend is selected.
+    pub body: Bytes,
+    /// Retained JSON payload for per-backend `"model"` rewriting when `alias.is_multi_target()`.
+    pub deferred_json: Option<serde_json::Value>,
+}
+
+/// Inspect a JSON inference request body against configured [`ModelAlias`] entries.
+///
+/// Merges default `core_parameters` (caller values always win). Single-target non-wildcard
+/// aliases rewrite `"model"` immediately; multi-target and wildcard aliases defer `"model"`
+/// rewriting until a specific backend is chosen so prefix hashing stays canonical across
+/// heterogeneous backends and failover rewrites to the retry backend's model ID.
+pub fn prepare_alias_request<'a>(
+    body: &[u8],
+    aliases: &'a [ModelAlias],
+) -> Option<PreparedAliasRequest<'a>> {
+    if aliases.is_empty() || body.is_empty() {
+        return None;
+    }
+    let mut val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = val.as_object_mut()?;
+    let req_model = obj.get("model").and_then(|v| v.as_str())?;
+    let alias = aliases.iter().find(|a| a.alias == req_model)?;
+
+    merge_alias_core_parameters(obj, &alias.core_parameters);
+
+    if alias.is_multi_target() {
+        let serialized = serde_json::to_vec(&val).ok().map(Bytes::from)?;
+        Some(PreparedAliasRequest {
+            alias,
+            body: serialized,
+            deferred_json: Some(val),
+        })
+    } else {
+        obj.insert(
+            "model".to_owned(),
+            serde_json::Value::String(alias.target_model.clone()),
+        );
+        let serialized = serde_json::to_vec(&val).ok().map(Bytes::from)?;
+        Some(PreparedAliasRequest {
+            alias,
+            body: serialized,
+            deferred_json: None,
+        })
+    }
+}
+
+/// Rewrite `"model"` in a retained JSON payload for a selected backend and serialize it.
+pub fn rewrite_json_model(base: &serde_json::Value, target_model: &str) -> Option<Bytes> {
+    let mut cloned = base.clone();
+    let obj = cloned.as_object_mut()?;
+    obj.insert(
+        "model".to_owned(),
+        serde_json::Value::String(target_model.to_owned()),
+    );
+    serde_json::to_vec(&cloned).ok().map(Bytes::from)
 }
 
 /// Rewrite a JSON inference request body when `"model"` matches a configured [`ModelAlias`].
@@ -204,22 +392,7 @@ pub fn rewrite_alias_request(body: &[u8], aliases: &[ModelAlias]) -> Option<Byte
         "model".to_owned(),
         serde_json::Value::String(alias.target_model.clone()),
     );
-    if !alias.core_parameters.is_empty() {
-        match obj.get_mut("core_parameters") {
-            Some(serde_json::Value::Object(existing_cp)) => {
-                for (k, v) in &alias.core_parameters {
-                    existing_cp.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-            }
-            None | Some(serde_json::Value::Null) => {
-                obj.insert(
-                    "core_parameters".to_owned(),
-                    serde_json::Value::Object(alias.core_parameters.clone()),
-                );
-            }
-            Some(_) => {}
-        }
-    }
+    merge_alias_core_parameters(obj, &alias.core_parameters);
 
     serde_json::to_vec(&val).ok().map(Bytes::from)
 }
@@ -264,6 +437,7 @@ pub struct BackendNode {
     pub index: usize,
     pub id: String,
     pub url: String,
+    pub weight: f64,
     pub telemetry: AtomicTelemetry,
     pub inflight_requests: AtomicUsize,
     pub inflight_prefill_tokens: AtomicU64,
@@ -283,6 +457,7 @@ impl BackendNode {
             index,
             id: spec.id,
             url: spec.url,
+            weight: spec.weight,
             telemetry: AtomicTelemetry::new(),
             inflight_requests: AtomicUsize::new(0),
             inflight_prefill_tokens: AtomicU64::new(0),
@@ -389,6 +564,12 @@ impl Router {
         let mut seen = HashSet::with_capacity(specs.len());
         let mut backends = Vec::with_capacity(specs.len());
         for (idx, spec) in specs.into_iter().enumerate() {
+            if !spec.weight.is_finite() || spec.weight <= 0.0 {
+                return Err(format!(
+                    "invalid weight {} for backend '{}': weight must be finite and > 0",
+                    spec.weight, spec.id
+                ));
+            }
             if !seen.insert(spec.id.clone()) {
                 return Err(format!("duplicate backend id '{}'", spec.id));
             }
@@ -400,7 +581,10 @@ impl Router {
             if alias.alias.trim().is_empty() {
                 return Err("empty model alias name".to_owned());
             }
-            if alias.target_model.trim().is_empty() {
+            if alias.target_model.trim().is_empty()
+                || alias.target_models.is_empty()
+                || alias.target_models.iter().any(|t| t.trim().is_empty())
+            {
                 return Err(format!("empty target model for alias '{}'", alias.alias));
             }
             if !seen_aliases.insert(alias.alias.clone()) {
@@ -472,10 +656,24 @@ impl Router {
 
         // Step 2: Optional model-capability filtering when backends advertise models.
         if let Some(model) = requested_model {
+            let matched_alias = self.config.aliases.iter().find(|a| a.alias == model);
+            let backend_serves = |b: &BackendNode| -> Option<bool> {
+                if let Some(alias) = matched_alias {
+                    let cache = b.telemetry.models_cache();
+                    if cache.model_ids.is_empty() {
+                        None
+                    } else {
+                        Some(alias.matches_backend_models(&cache.model_ids))
+                    }
+                } else {
+                    b.telemetry.serves_model(model)
+                }
+            };
+
             let capable: Vec<usize> = eligible
                 .iter()
                 .copied()
-                .filter(|&i| self.backends[i].telemetry.serves_model(model) == Some(true))
+                .filter(|&i| backend_serves(&self.backends[i]) == Some(true))
                 .collect();
             if !capable.is_empty() {
                 eligible = capable;
@@ -483,10 +681,10 @@ impl Router {
                 let any_known_serves = self
                     .backends
                     .iter()
-                    .any(|b| b.telemetry.serves_model(model) == Some(true));
+                    .any(|b| backend_serves(b) == Some(true));
                 let all_eligible_know_models = eligible
                     .iter()
-                    .all(|&i| self.backends[i].telemetry.serves_model(model).is_some());
+                    .all(|&i| backend_serves(&self.backends[i]).is_some());
                 if any_known_serves && all_eligible_know_models {
                     return None;
                 }
@@ -505,8 +703,10 @@ impl Router {
         // Snapshot candidate telemetry once for a consistent scoring pass.
         struct Candidate {
             idx: usize,
+            weight: f64,
             snap: TelemetrySnapshot,
             effective_active: u64,
+            projected_norm_load: f64,
             prefill_tokens: u64,
             is_prefill_busy: bool,
             is_saturated: bool,
@@ -517,7 +717,7 @@ impl Router {
         }
 
         let mut cands: Vec<Candidate> = Vec::with_capacity(eligible.len());
-        let mut min_effective_active = u64::MAX;
+        let mut min_projected_norm_load = f64::INFINITY;
         let mut any_non_prefill_busy = false;
 
         for &idx in &eligible {
@@ -536,7 +736,8 @@ impl Router {
             } else {
                 router_inflight
             };
-            min_effective_active = min_effective_active.min(effective_active);
+            let projected_norm_load = (effective_active as f64 + 1.0) / b.weight;
+            min_projected_norm_load = min_projected_norm_load.min(projected_norm_load);
 
             let prefill_tokens = b.inflight_prefill_tokens();
             let is_prefill_busy = threshold > 0 && prefill_tokens >= threshold;
@@ -547,8 +748,10 @@ impl Router {
 
             cands.push(Candidate {
                 idx,
+                weight: b.weight,
                 snap,
                 effective_active,
+                projected_norm_load,
                 prefill_tokens,
                 is_prefill_busy,
                 is_saturated,
@@ -561,16 +764,18 @@ impl Router {
 
         // Step 4: Score every eligible backend transparently.
         let max_imbalance = self.config.effective_max_prefix_imbalance();
-        let any_non_prefill_busy_within_imbalance = cands.iter().any(|c| {
-            !c.is_prefill_busy
-                && !c.is_saturated
-                && (max_imbalance == 0
-                    || c.effective_active.saturating_sub(min_effective_active) < max_imbalance)
-        });
+        let is_over_imbalance = |c: &Candidate| -> bool {
+            let weighted_imbalance =
+                (c.effective_active as f64 + 1.0) - min_projected_norm_load * c.weight;
+            max_imbalance > 0 && (weighted_imbalance + 1e-9) >= max_imbalance as f64
+        };
+        let any_non_prefill_busy_within_imbalance = cands
+            .iter()
+            .any(|c| !c.is_prefill_busy && !c.is_saturated && !is_over_imbalance(c));
         for c in &mut cands {
             let snap = &c.snap;
             let sat_penalty = if c.is_saturated { 100_000.0 } else { 0.0 };
-            let load_cost = (c.effective_active as f64) * 10.0;
+            let load_cost = c.projected_norm_load * 10.0;
             let queue_cost = if snap.flare.scraped {
                 (snap.flare.pending_requests as f64) * 35.0
                     + (snap.flare.parked_requests as f64) * 50.0
@@ -598,12 +803,12 @@ impl Router {
                 0.0
             };
 
-            let imbalance = c.effective_active.saturating_sub(min_effective_active);
+            let over_imbalance = is_over_imbalance(c);
             let prefix_credit = match self.config.policy {
                 RoutingPolicy::LeastLoaded => 0.0,
                 RoutingPolicy::Prefix | RoutingPolicy::SoftPd => {
                     if c.pmatch.matched_blocks > 0 || c.pmatch.matched_bytes > 0 {
-                        if max_imbalance > 0 && imbalance >= max_imbalance {
+                        if over_imbalance {
                             0.0
                         } else {
                             let matched_ratio = if c.pmatch.total_blocks > 0 {
@@ -619,7 +824,8 @@ impl Router {
                             // sticky backend is busy or prefilling so idle peers can absorb
                             // traffic using ~99.7% Selene cross-pair KV restore.
                             if self.config.shared_selene
-                                && (c.effective_active > min_effective_active || c.is_prefill_busy)
+                                && (c.projected_norm_load > min_projected_norm_load + 1e-9
+                                    || c.is_prefill_busy)
                             {
                                 raw_credit * 0.10
                             } else {
@@ -660,7 +866,7 @@ impl Router {
             c.full_score = base_score + soft_pd_penalty;
         }
 
-        // Step 5: Deterministic selection with exact round-robin tie-breaking.
+        // Step 5: Deterministic selection with exact weight-aware round-robin tie-breaking.
         let cursor = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
         let pick_best = |use_full: bool| -> usize {
             let mut best_pos = 0usize;
@@ -671,6 +877,10 @@ impl Router {
                 let sb = if use_full { b.full_score } else { b.base_score };
                 let better = if (sa - sb).abs() > 1e-6 {
                     sa < sb
+                } else if (a.projected_norm_load - b.projected_norm_load).abs() > 1e-9 {
+                    a.projected_norm_load < b.projected_norm_load
+                } else if (a.weight - b.weight).abs() > 1e-9 {
+                    a.weight > b.weight
                 } else if a.effective_active != b.effective_active {
                     a.effective_active < b.effective_active
                 } else if a.routed_total != b.routed_total {
@@ -701,7 +911,7 @@ impl Router {
                     && cands.iter().any(|c| {
                         c.is_prefill_busy
                             && (c.pmatch.matched_blocks > 0
-                                || c.effective_active <= chosen.effective_active)
+                                || c.projected_norm_load <= chosen.projected_norm_load + 1e-9)
                     })))
         {
             RouteReason::SoftPd
@@ -771,6 +981,7 @@ impl Router {
             backends_json.push(serde_json::json!({
                 "id": b.id,
                 "url": b.url,
+                "weight": b.weight,
                 "health": snap.health,
                 "inflight_requests": inflight,
                 "inflight_prefill_tokens": prefill,

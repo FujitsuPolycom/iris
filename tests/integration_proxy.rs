@@ -60,6 +60,15 @@ struct MockBackend {
 
 impl MockBackend {
     async fn start(name: &str, max_concurrency: u64, active_metric: u64) -> Self {
+        Self::start_with_model(name, "NemoChonk-Test", max_concurrency, active_metric).await
+    }
+
+    async fn start_with_model(
+        name: &str,
+        model_id: &str,
+        max_concurrency: u64,
+        active_metric: u64,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let alive = Arc::new(AtomicBool::new(true));
@@ -74,6 +83,7 @@ impl MockBackend {
         let shutdown = Arc::new(Notify::new());
 
         let name = name.to_owned();
+        let model_id = model_id.to_owned();
         let alive_c = Arc::clone(&alive);
         let reqs_c = Arc::clone(&requests_seen);
         let active_c = Arc::clone(&active_metric);
@@ -97,6 +107,7 @@ impl MockBackend {
                         }
                         let io = TokioIo::new(stream);
                         let name = name.clone();
+                        let model_id = model_id.clone();
                         let alive = Arc::clone(&alive_c);
                         let reqs = Arc::clone(&reqs_c);
                         let active = Arc::clone(&active_c);
@@ -106,9 +117,11 @@ impl MockBackend {
                         let g2 = Arc::clone(&g2_c);
                         let ug = Arc::clone(&ug_c);
                         let last_body = Arc::clone(&last_body_c);
+                        let shut = Arc::clone(&shut_c);
                         tokio::spawn(async move {
                             let svc = service_fn(move |req: Request<Incoming>| {
                                 let name = name.clone();
+                                let model_id = model_id.clone();
                                 let alive = Arc::clone(&alive);
                                 let reqs = Arc::clone(&reqs);
                                 let active = Arc::clone(&active);
@@ -248,7 +261,7 @@ impl MockBackend {
                                             let body = serde_json::json!({
                                                 "object": "list",
                                                 "data": [{
-                                                    "id": "NemoChonk-Test",
+                                                    "id": model_id,
                                                     "object": "model",
                                                     "flare": {
                                                         "max_concurrency": max_concurrency,
@@ -324,7 +337,10 @@ impl MockBackend {
                                     }
                                 }
                             });
-                            let _ = http1::Builder::new().serve_connection(io, svc).await;
+                            tokio::select! {
+                                _ = shut.notified() => {}
+                                _ = http1::Builder::new().serve_connection(io, svc) => {}
+                            }
                         });
                     }
                 }
@@ -1169,4 +1185,173 @@ async fn integration_rapid_back_to_back_c1_stale_scrape_stays_sticky() {
     lshutdown.notify_waiters();
     lb0.stop();
     lb1.stop();
+}
+
+#[tokio::test]
+async fn integration_heterogeneous_weighted_multi_target_alias_and_cross_tier_failover() {
+    let b_6k = MockBackend::start_with_model("tier-6k", "Model-6K", 16, 0).await;
+    let b_spark = MockBackend::start_with_model("tier-spark", "Model-Spark", 32, 0).await;
+
+    let (addr, _state, shutdown) = start_router(
+        vec![
+            ("tier-6k", format!("{},weight=5", b_6k.url())),
+            ("tier-spark", format!("{},weight=1", b_spark.url())),
+        ],
+        RouterConfig {
+            policy: RoutingPolicy::SoftPd,
+            max_prefix_imbalance: Some(1),
+            aliases: vec![
+                parse_model_alias("unified=Model-6K|Model-Spark?enable_thinking=true").unwrap(),
+                parse_model_alias("any=*").unwrap(),
+            ],
+            ..Default::default()
+        },
+        ProxyConfig {
+            metrics_interval: Duration::from_millis(0),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let client = test_client();
+
+    // 1. `/v1/models` lists `unified` with summed `max_concurrency: 48` (16 + 32) and both backends.
+    let models_resp = client
+        .get(format!("http://{addr}/v1/models").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(models_resp.status(), StatusCode::OK);
+    let models_json: serde_json::Value =
+        serde_json::from_slice(&models_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let data = models_json["data"].as_array().unwrap();
+    let unified = data
+        .iter()
+        .find(|m| m["id"] == "unified")
+        .expect("unified alias must be advertised");
+    assert_eq!(unified["flare"]["max_concurrency"], 48);
+    assert_eq!(
+        unified["flare"]["backends"],
+        serde_json::json!(["tier-6k", "tier-spark"])
+    );
+    assert_eq!(
+        unified["alias_of"],
+        serde_json::json!(["Model-6K", "Model-Spark"])
+    );
+    assert_eq!(unified["default_core_parameters"]["enable_thinking"], true);
+
+    let any = data
+        .iter()
+        .find(|m| m["id"] == "any")
+        .expect("wildcard alias must be advertised");
+    assert_eq!(any["alias_of"], "*");
+    assert_eq!(any["flare"]["max_concurrency"], 48);
+    assert_eq!(
+        any["flare"]["backends"],
+        serde_json::json!(["tier-6k", "tier-spark"])
+    );
+
+    // 2. `/status` exposes backend weights.
+    let status_resp = client
+        .get(format!("http://{addr}/status").parse().unwrap())
+        .await
+        .unwrap();
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(status_json["backends"][0]["weight"], 5.0);
+    assert_eq!(status_json["backends"][1]["weight"], 1.0);
+
+    // 3. C=1 on `unified` lands on weight=5 `tier-6k` with rewritten `"model": "Model-6K"`.
+    let shared_sys = "Heterogeneous unified alias prefix test. ".repeat(16);
+    let turn1 = serde_json::to_vec(&serde_json::json!({
+        "model": "unified",
+        "stream": true,
+        "messages": [
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Turn 1"}
+        ]
+    }))
+    .unwrap();
+    let r1 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(turn1)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.headers().get(HEADER_ROUTER_BACKEND).unwrap(), "tier-6k");
+    let _ = r1.into_body().collect().await.unwrap();
+
+    let seen_6k = b_6k.last_chat_body.lock().unwrap().clone().unwrap();
+    assert_eq!(seen_6k["model"], "Model-6K");
+    assert_eq!(seen_6k["core_parameters"]["enable_thinking"], true);
+    assert_eq!(b_spark.requests_seen.load(Ordering::Acquire), 0);
+
+    // 4. Follow-up turn stays sticky on `tier-6k` via canonical alias prefix.
+    let turn2 = serde_json::to_vec(&serde_json::json!({
+        "model": "unified",
+        "stream": true,
+        "messages": [
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Turn 1"},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "Turn 2"}
+        ]
+    }))
+    .unwrap();
+    let r2 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(turn2.clone())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r2.headers().get(HEADER_ROUTER_BACKEND).unwrap(), "tier-6k");
+    assert_eq!(
+        r2.headers().get(HEADER_ROUTER_REASON).unwrap(),
+        "prefix-hit"
+    );
+    let _ = r2.into_body().collect().await.unwrap();
+
+    // 5. Stop `tier-6k` -> failover automatically routes to `tier-spark` with rewritten `"model": "Model-Spark"`!
+    b_6k.stop();
+    drop(b_6k);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let r3 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(turn2)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert_eq!(
+        r3.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+        "tier-spark"
+    );
+    assert_eq!(r3.headers().get(HEADER_ROUTER_REASON).unwrap(), "fallback");
+    let _ = r3.into_body().collect().await.unwrap();
+
+    let seen_spark = b_spark.last_chat_body.lock().unwrap().clone().unwrap();
+    assert_eq!(seen_spark["model"], "Model-Spark");
+    assert_eq!(seen_spark["core_parameters"]["enable_thinking"], true);
+
+    shutdown.notify_waiters();
+    b_spark.stop();
 }

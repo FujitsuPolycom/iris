@@ -21,11 +21,11 @@ struct Cli {
     #[arg(long, default_value = "0.0.0.0:8050")]
     listen: String,
 
-    /// Upstream backend URL (`http://host:port` or `name=http://host:port`). Repeatable.
+    /// Upstream backend URL (`http://host:port` or `name=http://host:port[,weight=W]`). Repeatable.
     #[arg(long = "backend", required = true)]
     backends: Vec<String>,
 
-    /// Short model alias (`ALIAS=TARGET[?k1=v1,k2=v2]`) with optional default `core_parameters`. Repeatable.
+    /// Short model alias (`ALIAS=TARGET1[|TARGET2|*][?k1=v1,k2=v2]`) with optional default `core_parameters`. Repeatable.
     #[arg(long = "alias")]
     aliases: Vec<String>,
 
@@ -109,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .router
         .backends()
         .iter()
-        .map(|b| format!("{}={}", b.id, b.url))
+        .map(|b| format!("{}={} (w={})", b.id, b.url, b.weight))
         .collect();
     eprintln!(
         "iris listening on http://{bound} policy={} shared_selene={} max_prefix_imbalance={} prefill_busy_threshold={} lru={} aliases={} backends=[{}]",

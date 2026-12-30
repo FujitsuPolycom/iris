@@ -25,7 +25,7 @@ use crate::metrics::{
     fetch_backend_text, poll_backend_once, spawn_scrapers,
 };
 use crate::prefix::{PrefixAnalysis, extract_request_prefix};
-use crate::router::{RequestLease, Router, rewrite_alias_request};
+use crate::router::{RequestLease, Router, prepare_alias_request, rewrite_json_model};
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 pub const HEADER_ROUTER_BACKEND: &str = "x-iris-backend";
@@ -428,7 +428,7 @@ async fn handle_models(state: Arc<ProxyState>) -> Response<ProxyBody> {
     let mut merged: HashMap<String, serde_json::Value> = HashMap::new();
     let mut backends_by_model: HashMap<String, Vec<String>> = HashMap::new();
 
-    for backend in chosen {
+    for backend in &chosen {
         let cache = backend.telemetry.models_cache();
         let Some(payload) = cache.raw_payload else {
             continue;
@@ -481,11 +481,6 @@ async fn handle_models(state: Arc<ProxyState>) -> Response<ProxyBody> {
 
     let aliases = &state.router.config().aliases;
     let mut data = Vec::with_capacity(order.len() + aliases.len());
-    let mut finalized_by_id: HashMap<String, serde_json::Value> = if aliases.is_empty() {
-        HashMap::new()
-    } else {
-        HashMap::with_capacity(order.len())
-    };
     for id in order {
         if let Some(mut entry) = merged.remove(&id) {
             if let Some(flare_obj) = entry.get_mut("flare").and_then(|f| f.as_object_mut())
@@ -493,30 +488,79 @@ async fn handle_models(state: Arc<ProxyState>) -> Response<ProxyBody> {
             {
                 flare_obj.insert("backends".to_owned(), serde_json::json!(b_list));
             }
-            if !aliases.is_empty() {
-                finalized_by_id.insert(id, entry.clone());
-            }
             data.push(entry);
         }
     }
 
     for alias in aliases {
-        if let Some(target_entry) = finalized_by_id.get(&alias.target_model) {
-            let mut aliased = target_entry.clone();
+        let mut base_entry: Option<serde_json::Value> = None;
+        let mut matched_backends: Vec<String> = Vec::new();
+        let mut total_max_conc: u64 = 0;
+        let mut has_max_conc = false;
+
+        for backend in &chosen {
+            let cache = backend.telemetry.models_cache();
+            let Some(payload) = cache.raw_payload else {
+                continue;
+            };
+            let Some(items) = payload.get("data").and_then(|d| d.as_array()) else {
+                continue;
+            };
+            let matched_item = if alias.is_wildcard() {
+                items
+                    .iter()
+                    .find(|item| item.get("id").and_then(|v| v.as_str()).is_some())
+            } else {
+                alias.target_models.iter().find_map(|target| {
+                    items
+                        .iter()
+                        .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(target))
+                })
+            };
+            if let Some(item) = matched_item {
+                if base_entry.is_none() {
+                    base_entry = Some(item.clone());
+                }
+                matched_backends.push(backend.id.clone());
+                if let Some(mc) = item
+                    .get("flare")
+                    .and_then(|f| f.get("max_concurrency"))
+                    .and_then(|v| v.as_u64())
+                {
+                    total_max_conc = total_max_conc.saturating_add(mc);
+                    has_max_conc = true;
+                }
+            }
+        }
+
+        if let Some(mut aliased) = base_entry {
             if let Some(obj) = aliased.as_object_mut() {
                 obj.insert(
                     "id".to_owned(),
                     serde_json::Value::String(alias.alias.clone()),
                 );
-                obj.insert(
-                    "alias_of".to_owned(),
-                    serde_json::Value::String(alias.target_model.clone()),
-                );
+                let alias_of = if alias.is_wildcard() {
+                    serde_json::Value::String("*".to_owned())
+                } else if alias.target_models.len() == 1 {
+                    serde_json::Value::String(alias.target_model.clone())
+                } else {
+                    serde_json::json!(alias.target_models)
+                };
+                obj.insert("alias_of".to_owned(), alias_of);
                 if !alias.core_parameters.is_empty() {
                     obj.insert(
                         "default_core_parameters".to_owned(),
                         serde_json::Value::Object(alias.core_parameters.clone()),
                     );
+                }
+                if let Some(flare_obj) = obj.get_mut("flare").and_then(|f| f.as_object_mut()) {
+                    if has_max_conc {
+                        flare_obj.insert(
+                            "max_concurrency".to_owned(),
+                            serde_json::Value::from(total_max_conc),
+                        );
+                    }
+                    flare_obj.insert("backends".to_owned(), serde_json::json!(matched_backends));
                 }
             }
             data.push(aliased);
@@ -551,15 +595,19 @@ async fn handle_routed_proxy(
         }
     };
 
-    let (body_bytes, body_rewritten) = if parts.method == Method::POST && !raw_body_bytes.is_empty()
-    {
-        match rewrite_alias_request(&raw_body_bytes, &state.router.config().aliases) {
-            Some(rewritten) => (rewritten, true),
-            None => (raw_body_bytes, false),
-        }
-    } else {
-        (raw_body_bytes, false)
-    };
+    let (body_bytes, base_body_rewritten, deferred_alias) =
+        if parts.method == Method::POST && !raw_body_bytes.is_empty() {
+            match prepare_alias_request(&raw_body_bytes, &state.router.config().aliases) {
+                Some(prepared) => (
+                    prepared.body,
+                    true,
+                    prepared.deferred_json.map(|json| (prepared.alias, json)),
+                ),
+                None => (raw_body_bytes, false, None),
+            }
+        } else {
+            (raw_body_bytes, false, None)
+        };
 
     let analysis: Option<PrefixAnalysis> = if extract_prefix && !body_bytes.is_empty() {
         Some(extract_request_prefix(&body_bytes))
@@ -589,6 +637,26 @@ async fn handle_routed_proxy(
         };
         exclude_mask |= 1u64 << lease.backend_idx();
 
+        let (attempt_body, body_rewritten) = if let Some((alias, ref base_json)) = deferred_alias {
+            let model_ids = lease.backend().telemetry.models_cache().model_ids;
+            let resolved = alias.resolve_backend_model(&model_ids).or_else(|| {
+                if alias.is_wildcard() {
+                    None
+                } else {
+                    Some(alias.target_model.clone())
+                }
+            });
+            match resolved
+                .as_deref()
+                .and_then(|target| rewrite_json_model(base_json, target))
+            {
+                Some(rewritten) => (rewritten, true),
+                None => (body_bytes.clone(), base_body_rewritten),
+            }
+        } else {
+            (body_bytes.clone(), base_body_rewritten)
+        };
+
         let upstream_url = format!("{}{}", lease.backend().url, path_and_query);
         let mut up_builder = Request::builder()
             .method(parts.method.clone())
@@ -605,11 +673,11 @@ async fn handle_routed_proxy(
                 hdrs.append(k.clone(), v.clone());
             }
             if body_rewritten {
-                hdrs.insert(CONTENT_LENGTH, HeaderValue::from(body_bytes.len()));
+                hdrs.insert(CONTENT_LENGTH, HeaderValue::from(attempt_body.len()));
             }
         }
 
-        let up_req = match up_builder.body(Full::new(body_bytes.clone())) {
+        let up_req = match up_builder.body(Full::new(attempt_body)) {
             Ok(r) => r,
             Err(err) => {
                 lease.mark_completed();

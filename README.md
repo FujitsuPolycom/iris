@@ -8,11 +8,11 @@ Designed for the HyperFlare ecosystem (`Helios`, `Selene`, `Eos`, `Orbit`, `Flar
 
 - **Zero-copy HTTP/1.1 + SSE streaming proxy (`src/proxy.rs`)**: Built on `hyper` 1.x + `tokio` with pooled upstream connections, configurable request body limit (default 256 MiB), automatic pre-response failover, merged `/v1/models` (`flare.max_concurrency` summed across replicas), and diagnostic `x-iris-backend` / `x-iris-reason` headers.
 - **Canonical BLAKE3 prefix index (`src/prefix.rs`)**: Hashes OpenAI-compatible requests (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`) into 256-byte (~64-token) chained BLAKE3 blocks stored in a bounded O(1) LRU index. Multimodal `image_url` / base64 payloads are digested directly from borrowed JSON slices without copying multi-megabyte strings.
-- **Soft-PD + `--max-prefix-imbalance` scheduler (`src/router.rs`)**: Tracks router-local `inflight_requests` and `inflight_prefill_tokens` with RAII drop guards. Prefill tokens release on the **first non-empty upstream response/SSE chunk (TTFT)** or on drop/abort. Short interactive requests steer off replicas mid-long-prefill onto idle peers, while `--max-prefix-imbalance` bounds lead skew so heavy shared-prefix bursts scale smoothly across replicas.
+- **Soft-PD + weighted heterogeneous scheduling (`src/router.rs`)**: Tracks router-local `inflight_requests` and `inflight_prefill_tokens` with RAII drop guards. Optional per-backend `--backend name=url,weight=<W>` (or `,w=<W>`) uses queueing-theory projected normalized load `(active + 1) / weight` and scale-invariant `--max-prefix-imbalance` so fast GPU tiers absorb interactive and low-concurrency traffic before spilling proportionally onto slower tiers. Prefill tokens release on the **first non-empty upstream response/SSE chunk (TTFT)** or on drop/abort.
 - **Race-free stale-scrape completion tracking (`src/metrics.rs`, `src/router.rs`)**: Captures each backend's router completion counter before `/metrics` scrapes so stale `flare_active_requests` and saturation gauges never cause phantom evictions on rapid back-to-back turns.
 - **Selene intake-pressure awareness (`src/metrics.rs`, `src/router.rs`)**: Scrapes native Flare 0.8.0 gauges including `flare_host_cache_inbound_waiting` and labeled `flare_host_cache_pool_refusal_drops_total{reason="..."}` (tracked as per-scrape deltas), steering new traffic away from replicas experiencing Selene host-cache intake backpressure. With `--shared-selene`, prefix affinity scales down on busy/prefilling replicas to leverage cross-replica Selene KV restore.
 - **Full native Flare `/metrics` aggregation**: Serves strict OpenMetrics-compliant aggregated `flare_*` metrics alongside `iris_*` router counters/histograms and `flare_proxy_healthy_backends`, plus drop-in `GET /metrics?format=json` (and `Accept: application/json`) aggregation.
-- **Short model & `core_parameters` presets (`--alias`)**: Repeatable `--alias ALIAS=TARGET[?k1=v1,k2=v2]` rewrites matching `"model"` requests, injects default `"core_parameters"` (caller-supplied keys always win), advertises aliases in `/v1/models` and `/status`, and hashes prefixes against the resolved model and merged parameters.
+- **Single, multi-target, and wildcard model aliases (`--alias`)**: Repeatable `--alias ALIAS=TARGET1[|TARGET2|*][?k1=v1,k2=v2]` normalizes heterogeneous backend model names under one unified alias, injects default `"core_parameters"` (caller-supplied keys always win), merges matching backends and sums `flare.max_concurrency` in `/v1/models`, hashes prefixes canonically across heterogeneous tiers, and rewrites `"model"` per selected backend (including across failover).
 
 ## Quick Start
 
@@ -39,15 +39,31 @@ iris \
   --alias steered=DeepSeek-V4.1-Flash?steering_scale=1.0,enable_thinking=true
 ```
 
-Backends may be specified as either `http://host:port` (auto-named `backend-0`, `backend-1`, ...) or `name=http://host:port`.
+### Weighted heterogeneous 4-pair cluster with multi-target alias
+
+```bash
+iris \
+  --listen 0.0.0.0:8055 \
+  --backend fast-pair0=http://127.0.0.1:8053,weight=5 \
+  --backend fast-pair1=http://127.0.0.1:8054,weight=5 \
+  --backend bulk-pair0=http://127.0.0.1:8061,weight=1 \
+  --backend bulk-pair1=http://127.0.0.1:8062,weight=1 \
+  --policy soft-pd \
+  --max-prefix-imbalance 1 \
+  --alias unified-model=Model-Fast-Quant|Model-Bulk-Quant
+```
+
+At concurrency `C=1..10`, requests stay on the `weight=5` fast pairs (`5+5+0+0`); at `C=11..12` overflow spills proportionally onto the `weight=1` pairs (`5+5+1+1`), with automatic per-backend model-ID rewriting and cross-tier failover.
+
+Backends may be specified as `http://host:port[,weight=W]` (auto-named `backend-0`, `backend-1`, ...) or `name=http://host:port[,weight=W]` (shorthand `,w=W` is also accepted; default weight is `1.0`).
 
 ## CLI Options
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--listen` | `0.0.0.0:8050` | Bind address (`host:port`) |
-| `--backend` | *(required, repeatable)* | Upstream backend URL (`http://host:port` or `name=http://host:port`) |
-| `--alias` | *(optional, repeatable)* | Model alias preset (`ALIAS=TARGET[?k1=v1,k2=v2]`) with optional default `core_parameters` |
+| `--backend` | *(required, repeatable)* | Upstream backend URL (`http://host:port` or `name=http://host:port[,weight=W]`; `,w=W` shorthand supported) |
+| `--alias` | *(optional, repeatable)* | Model alias preset (`ALIAS=TARGET1[|TARGET2|*][?k1=v1,k2=v2]`) with optional default `core_parameters` |
 | `--policy` | `soft-pd` | Routing policy: `soft-pd`, `prefix`, or `least-loaded` |
 | `--shared-selene` | `false` | Reduce prefix stickiness on busy/prefilling backends sharing a Selene KV pool |
 | `--max-prefix-imbalance` | `1` (with `--shared-selene`), `2` (without) | Max active-request lead a prefix-sticky backend may hold before spilling (`0` disables spillover) |

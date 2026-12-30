@@ -1693,3 +1693,280 @@ fn json_metrics_aggregate_exact_ints_weighted_median_sleep_and_constants() {
     assert_eq!(merged_disagree["sleep"]["is_sleeping"], true);
     assert!(merged_disagree["sleep"]["level"].is_null());
 }
+
+// ---------------------------------------------------------------------------
+// v0.2.0: Weighted heterogeneous routing & multi-target/wildcard alias tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn backend_spec_weight_parsing_valid_and_invalid() {
+    // Defaults to weight 1.0 for both named and unnamed forms.
+    let s0 = parse_backend_spec("http://127.0.0.1:8053", 0).unwrap();
+    assert_eq!(s0.id, "backend-0");
+    assert_eq!(s0.url, "http://127.0.0.1:8053");
+    assert_eq!(s0.weight, 1.0);
+
+    let s1 = parse_backend_spec("6k-pair0=http://127.0.0.1:8053/", 0).unwrap();
+    assert_eq!(s1.id, "6k-pair0");
+    assert_eq!(s1.url, "http://127.0.0.1:8053");
+    assert_eq!(s1.weight, 1.0);
+
+    // Explicit `weight=` and `w=` attributes (integers and floats).
+    let s2 = parse_backend_spec("6k-pair0=http://127.0.0.1:8053,weight=5", 0).unwrap();
+    assert_eq!(s2.id, "6k-pair0");
+    assert_eq!(s2.url, "http://127.0.0.1:8053");
+    assert_eq!(s2.weight, 5.0);
+
+    let s3 = parse_backend_spec("http://127.0.0.1:8054/,w=2.5", 1).unwrap();
+    assert_eq!(s3.id, "backend-1");
+    assert_eq!(s3.url, "http://127.0.0.1:8054");
+    assert_eq!(s3.weight, 2.5);
+
+    // Invalid weights, missing `=`, empty values, trailing commas, and unknown attributes rejected.
+    for bad in [
+        "http://127.0.0.1:8053,weight=0",
+        "http://127.0.0.1:8053,weight=-1",
+        "http://127.0.0.1:8053,weight=NaN",
+        "http://127.0.0.1:8053,weight=inf",
+        "http://127.0.0.1:8053,weight=-inf",
+        "http://127.0.0.1:8053,weight=abc",
+        "http://127.0.0.1:8053,weight=",
+        "http://127.0.0.1:8053,weight",
+        "http://127.0.0.1:8053,foo=1",
+        "http://127.0.0.1:8053,",
+        "http://127.0.0.1:8053,weight=5,",
+        "=http://127.0.0.1:8053,weight=5",
+    ] {
+        assert!(
+            parse_backend_spec(bad, 0).is_err(),
+            "expected '{bad}' to be rejected"
+        );
+    }
+}
+
+#[test]
+fn scheduler_heterogeneous_4backend_weighted_split_and_prefix_stickiness() {
+    let specs = vec![
+        parse_backend_spec("6k0=http://127.0.0.1:9001,weight=5", 0).unwrap(),
+        parse_backend_spec("6k1=http://127.0.0.1:9002,weight=5", 1).unwrap(),
+        parse_backend_spec("spark-a=http://127.0.0.1:9003,weight=1", 2).unwrap(),
+        parse_backend_spec("spark-b=http://127.0.0.1:9004,weight=1", 3).unwrap(),
+    ];
+    let cfg = RouterConfig {
+        policy: RoutingPolicy::SoftPd,
+        max_prefix_imbalance: Some(1),
+        ..Default::default()
+    };
+    let router = Router::new(specs, cfg).unwrap();
+
+    // Verify status_json exposes weights accurately.
+    let status = router.status_json();
+    assert_eq!(status["backends"][0]["weight"], 5.0);
+    assert_eq!(status["backends"][1]["weight"], 5.0);
+    assert_eq!(status["backends"][2]["weight"], 1.0);
+    assert_eq!(status["backends"][3]["weight"], 1.0);
+
+    // 1. Cold concurrent requests:
+    //    C=1..10 stays 100% on 6k0/6k1 (5+5+0+0), zero requests sent to Sparks!
+    //    C=11 spills to spark-a, C=12 spills to spark-b, C=24 splits exact 10+10+2+2 (5:5:1:1)!
+    let mut leases = Vec::with_capacity(24);
+    let mut counts = [0usize; 4];
+    for i in 0..24 {
+        let req = extract_request_prefix(
+            &serde_json::to_vec(&serde_json::json!({
+                "model": "m",
+                "prompt": format!("Unique heterogeneous request #{i} with fresh context")
+            }))
+            .unwrap(),
+        );
+        let lease = router.acquire(Some(req), 0).unwrap();
+        counts[lease.backend_idx()] += 1;
+        leases.push(lease);
+
+        let n = i + 1;
+        if n <= 10 {
+            assert_eq!(
+                counts[2] + counts[3],
+                0,
+                "C={n} must send 0 requests to weight=1 Sparks (got {counts:?})"
+            );
+        }
+        if n == 10 {
+            assert_eq!(counts, [5, 5, 0, 0], "C=10 must split exact 5+5+0+0");
+        } else if n == 11 {
+            assert_eq!(counts, [5, 5, 1, 0], "C=11 must spill to spark-a (5+5+1+0)");
+        } else if n == 12 {
+            assert_eq!(counts, [5, 5, 1, 1], "C=12 must spill to spark-b (5+5+1+1)");
+        } else if n == 24 {
+            assert_eq!(
+                counts,
+                [10, 10, 2, 2],
+                "C=24 must split exact 10+10+2+2 (5:5:1:1)"
+            );
+        }
+    }
+    for l in leases {
+        l.mark_completed();
+    }
+
+    // 2. Shared-prefix stickiness on heterogeneous weights:
+    //    Warm 6k0 -> sequential C=1 turns stay 100% sticky on 6k0;
+    //    concurrent C=3 keeps prefix_credit on 6k0 even though Sparks have active=0!
+    let shared_sys = "Shared heterogeneous prefix system prompt. ".repeat(40);
+    let shared_req = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": "Hello"}
+            ]
+        }))
+        .unwrap(),
+    );
+
+    // Warm 6k0 explicitly (exclude others for deterministic initial home).
+    let warm = router.acquire(Some(shared_req.clone()), 0b1110).unwrap();
+    assert_eq!(warm.backend_idx(), 0);
+    warm.mark_first_byte();
+    warm.mark_completed();
+    drop(warm);
+
+    // Sequential C=1 turns stay sticky on 6k0.
+    for _ in 0..4 {
+        let seq = router.acquire(Some(shared_req.clone()), 0).unwrap();
+        assert_eq!(seq.backend_idx(), 0);
+        assert_eq!(seq.reason(), RouteReason::PrefixHit);
+        seq.mark_first_byte();
+        seq.mark_completed();
+        drop(seq);
+    }
+
+    // Concurrent C=3: req 1 -> 6k0 (PrefixHit), req 2 -> 6k1 (weighted_imbalance=1 >= 1),
+    // req 3 -> 6k0 (weighted_imbalance=0 < 1, keeps prefix_credit despite Sparks at active=0!).
+    let l1 = router.acquire(Some(shared_req.clone()), 0).unwrap();
+    assert_eq!(l1.backend_idx(), 0);
+    assert_eq!(l1.reason(), RouteReason::PrefixHit);
+
+    let l2 = router.acquire(Some(shared_req.clone()), 0).unwrap();
+    assert_eq!(l2.backend_idx(), 1);
+
+    let l3 = router.acquire(Some(shared_req), 0).unwrap();
+    assert_eq!(
+        l3.backend_idx(),
+        0,
+        "C=3 must keep prefix_credit on 6k0 even though Sparks have active=0"
+    );
+    assert_eq!(l3.reason(), RouteReason::PrefixHit);
+
+    l1.mark_completed();
+    l2.mark_completed();
+    l3.mark_completed();
+}
+
+#[test]
+fn model_alias_multi_target_and_wildcard_parsing_and_filtering() {
+    // Multi-target with core_parameters.
+    let multi =
+        parse_model_alias("unified=Model-6K|Model-Spark?enable_thinking=true,top_k=32").unwrap();
+    assert_eq!(multi.alias, "unified");
+    assert_eq!(multi.target_model, "Model-6K");
+    assert_eq!(multi.target_models, vec!["Model-6K", "Model-Spark"]);
+    assert!(!multi.is_wildcard());
+    assert!(multi.is_multi_target());
+    assert_eq!(multi.core_parameters["enable_thinking"], true);
+    assert_eq!(multi.core_parameters["top_k"], 32);
+
+    assert_eq!(
+        multi
+            .resolve_backend_model(&["Model-6K".to_owned()])
+            .as_deref(),
+        Some("Model-6K")
+    );
+    assert_eq!(
+        multi
+            .resolve_backend_model(&["Model-Spark".to_owned()])
+            .as_deref(),
+        Some("Model-Spark")
+    );
+    assert_eq!(
+        multi.resolve_backend_model(&["Other-Model".to_owned()]),
+        None
+    );
+    assert!(multi.matches_backend_models(&["Model-Spark".to_owned()]));
+    assert!(!multi.matches_backend_models(&[]));
+
+    // Wildcard alias.
+    let wild = parse_model_alias("any=*?steering_scale=0.5").unwrap();
+    assert!(wild.is_wildcard());
+    assert!(wild.is_multi_target());
+    assert_eq!(
+        wild.resolve_backend_model(&["First-Model".to_owned(), "Second".to_owned()])
+            .as_deref(),
+        Some("First-Model")
+    );
+    assert_eq!(wild.resolve_backend_model(&[]), None);
+    assert!(!wild.matches_backend_models(&[]));
+    assert!(wild.matches_backend_models(&["Any-Model".to_owned()]));
+
+    // Invalid empty segments or wildcard mixed with explicit targets rejected.
+    for bad in [
+        "u=a||b",
+        "u=|a",
+        "u=a|",
+        "u=a| |b",
+        "u=*|a",
+        "u=a|*",
+        "u=a||b?k=1",
+    ] {
+        assert!(
+            parse_model_alias(bad).is_err(),
+            "expected '{bad}' to be rejected"
+        );
+    }
+
+    // Router::acquire Step 2 capability filtering for multi-target alias excludes unrelated backend.
+    let specs = vec![
+        parse_backend_spec("b-6k=http://127.0.0.1:9001,weight=5", 0).unwrap(),
+        parse_backend_spec("b-spark=http://127.0.0.1:9002,weight=1", 1).unwrap(),
+        parse_backend_spec("b-other=http://127.0.0.1:9003,weight=10", 2).unwrap(),
+    ];
+    let router = Router::new(
+        specs,
+        RouterConfig {
+            aliases: vec![multi],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    router.backends()[0]
+        .telemetry
+        .update_models(serde_json::json!({"data": [{"id": "Model-6K"}]}));
+    router.backends()[1]
+        .telemetry
+        .update_models(serde_json::json!({"data": [{"id": "Model-Spark"}]}));
+    router.backends()[2]
+        .telemetry
+        .update_models(serde_json::json!({"data": [{"id": "Unrelated-Model"}]}));
+
+    let req = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "unified",
+            "prompt": "Route only to Model-6K or Model-Spark"
+        }))
+        .unwrap(),
+    );
+    // Even though b-other has weight=10, it does NOT serve unified -> picks b-6k.
+    let l1 = router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(l1.backend_idx(), 0);
+    // Excluding b-6k picks b-spark.
+    let l2 = router.acquire(Some(req.clone()), 1u64 << 0).unwrap();
+    assert_eq!(l2.backend_idx(), 1);
+    // Excluding both b-6k and b-spark returns None (never routes to b-other).
+    assert!(
+        router
+            .acquire(Some(req), (1u64 << 0) | (1u64 << 1))
+            .is_none()
+    );
+    l1.mark_completed();
+    l2.mark_completed();
+}
