@@ -106,9 +106,14 @@ enum Command {
 #[cfg(feature = "tui")]
 #[derive(Debug, Args)]
 struct TopArgs {
-    /// Target iris URL(s) (`http://host:port`, `host:port`, or `label=http://host:port`; default: http://127.0.0.1:8052).
+    /// Target iris URL(s) (`http://host:port`, `host:port`, or `label=http://host:port[,admin=http://host:port]`; default: http://127.0.0.1:8052).
     #[arg(value_name = "URL")]
     urls: Vec<String>,
+
+    /// Path to a file containing the admin bearer token for interactive drain/undrain (`d`/`D`).
+    /// Overridden by `IRIS_ADMIN_TOKEN`; falls back to `IRIS_ADMIN_TOKEN_FILE`.
+    #[arg(long)]
+    admin_token_file: Option<PathBuf>,
 
     /// Refresh interval in milliseconds (clamped to 100..=10000).
     #[arg(long, default_value_t = iris::tui::DEFAULT_INTERVAL_MS)]
@@ -123,17 +128,72 @@ struct TopArgs {
     no_color: bool,
 }
 
+fn resolve_admin_token(
+    cli_token_file: Option<&std::path::Path>,
+    config_token_file: Option<&std::path::Path>,
+    allow_env_token_file: bool,
+) -> Result<Option<String>, String> {
+    let env_token = std::env::var("IRIS_ADMIN_TOKEN");
+    let env_file = std::env::var_os("IRIS_ADMIN_TOKEN_FILE")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    resolve_admin_token_with_env(
+        env_token,
+        cli_token_file,
+        env_file.as_deref(),
+        config_token_file,
+        allow_env_token_file,
+    )
+}
+
+fn resolve_admin_token_with_env(
+    env_token: Result<String, std::env::VarError>,
+    cli_token_file: Option<&std::path::Path>,
+    env_token_file: Option<&std::path::Path>,
+    config_token_file: Option<&std::path::Path>,
+    allow_env_token_file: bool,
+) -> Result<Option<String>, String> {
+    match env_token {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_owned()));
+            }
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("IRIS_ADMIN_TOKEN environment variable is not valid UTF-8".to_owned());
+        }
+    }
+    if let Some(path) = cli_token_file {
+        return Ok(Some(load_admin_token_file(path)?));
+    }
+    if allow_env_token_file && let Some(path) = env_token_file {
+        return Ok(Some(load_admin_token_file(path)?));
+    }
+    if let Some(path) = config_token_file {
+        return Ok(Some(load_admin_token_file(path)?));
+    }
+    Ok(None)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     #[cfg(feature = "tui")]
     if let Some(Command::Top(top)) = cli.command {
+        let admin_token = if top.once && top.admin_token_file.is_none() {
+            None
+        } else {
+            resolve_admin_token(top.admin_token_file.as_deref(), None, true)?
+        };
         let cfg = iris::tui::TopConfig {
             urls: top.urls,
             interval_ms: top.interval_ms,
             once: top.once,
             no_color: top.no_color,
+            admin_token,
         };
         return iris::tui::run_top(cfg).await;
     }
@@ -186,25 +246,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .clone()
         .or_else(|| file_cfg.as_ref().and_then(|fc| fc.admin_listen.clone()));
 
-    let env_token = std::env::var("IRIS_ADMIN_TOKEN")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
     let file_token_path = match (&file_cfg, cli.config.as_deref()) {
         (Some(fc), Some(cfg_path)) => fc.resolve_admin_token_file(cfg_path),
         _ => None,
     };
-    let admin_token = if let Some(tok) = env_token {
-        Some(tok)
-    } else if let Some(path) = cli
-        .admin_token_file
-        .as_deref()
-        .or(file_token_path.as_deref())
-    {
-        Some(load_admin_token_file(path)?)
-    } else {
-        None
-    };
+    let admin_token = resolve_admin_token(
+        cli.admin_token_file.as_deref(),
+        file_token_path.as_deref(),
+        false,
+    )?;
 
     let cli_aliases_fallback = if !cli.aliases.is_empty() {
         Some(aliases.clone())
@@ -514,7 +564,9 @@ mod tests {
             "iris",
             "top",
             "http://192.0.2.10:8055",
-            "spark=192.0.2.20:8050",
+            "spark=192.0.2.20:8050,admin=127.0.0.1:9050",
+            "--admin-token-file",
+            "admin.token",
             "--interval-ms",
             "100",
             "--once",
@@ -525,8 +577,12 @@ mod tests {
             Some(Command::Top(top)) => {
                 assert_eq!(
                     top.urls,
-                    vec!["http://192.0.2.10:8055", "spark=192.0.2.20:8050"]
+                    vec![
+                        "http://192.0.2.10:8055",
+                        "spark=192.0.2.20:8050,admin=127.0.0.1:9050"
+                    ]
                 );
+                assert_eq!(top.admin_token_file, Some(PathBuf::from("admin.token")));
                 assert_eq!(top.interval_ms, 100);
                 assert!(top.once);
                 assert!(top.no_color);
@@ -534,8 +590,102 @@ mod tests {
             None => panic!("expected Top subcommand"),
         }
 
-        let spec = iris::tui::parse_target_spec("spark=192.0.2.20:8050").unwrap();
+        let spec =
+            iris::tui::parse_target_spec("spark=192.0.2.20:8050,admin=127.0.0.1:9050").unwrap();
         assert_eq!(spec.label, "spark");
         assert_eq!(spec.url, "http://192.0.2.20:8050");
+        assert_eq!(spec.admin_url.as_deref(), Some("http://127.0.0.1:9050"));
+    }
+
+    #[test]
+    fn resolve_admin_token_precedence_scoping_and_utf8_errors() {
+        let dir = std::env::temp_dir().join(format!("iris-tok-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cli_file = dir.join("cli.token");
+        let env_file = dir.join("env.token");
+        let cfg_file = dir.join("cfg.token");
+        std::fs::write(&cli_file, "  cli-secret  \n").unwrap();
+        std::fs::write(&env_file, "env-file-secret\n").unwrap();
+        std::fs::write(&cfg_file, "cfg-secret\n").unwrap();
+
+        // Direct env token wins over all files and trims whitespace.
+        assert_eq!(
+            resolve_admin_token_with_env(
+                Ok("  direct-env  ".to_owned()),
+                Some(&cli_file),
+                Some(&env_file),
+                Some(&cfg_file),
+                true,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("direct-env")
+        );
+
+        // Non-UTF-8 env token fails closed without leaking bytes.
+        let bad = resolve_admin_token_with_env(
+            Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                "bad",
+            ))),
+            Some(&cli_file),
+            None,
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(bad.contains("not valid UTF-8"));
+
+        // Server path (`allow_env_token_file = false`) ignores IRIS_ADMIN_TOKEN_FILE and honors config.
+        assert_eq!(
+            resolve_admin_token_with_env(
+                Err(std::env::VarError::NotPresent),
+                None,
+                Some(&env_file),
+                Some(&cfg_file),
+                false,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("cfg-secret")
+        );
+        assert_eq!(
+            resolve_admin_token_with_env(
+                Err(std::env::VarError::NotPresent),
+                None,
+                Some(&env_file),
+                None,
+                false,
+            )
+            .unwrap(),
+            None
+        );
+
+        // `iris top` path (`allow_env_token_file = true`) reads IRIS_ADMIN_TOKEN_FILE unless CLI overrides.
+        assert_eq!(
+            resolve_admin_token_with_env(
+                Err(std::env::VarError::NotPresent),
+                None,
+                Some(&env_file),
+                None,
+                true,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("env-file-secret")
+        );
+        assert_eq!(
+            resolve_admin_token_with_env(
+                Err(std::env::VarError::NotPresent),
+                Some(&cli_file),
+                Some(&env_file),
+                None,
+                true,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("cli-secret")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,9 +1,11 @@
 use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
+use std::fmt;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use http::Request;
+use http::header::{ACCEPT, AUTHORIZATION, HeaderValue};
+use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -11,7 +13,7 @@ use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::{FlareMetrics, HealthState, HttpClient};
-use crate::router::TtftSummary;
+use crate::router::{TtftSummary, validate_backend_id};
 
 pub const DEFAULT_TOP_URL: &str = "http://127.0.0.1:8052";
 pub const DEFAULT_INTERVAL_MS: u64 = 250;
@@ -23,40 +25,90 @@ pub const HISTORY_LEN: usize = 60;
 const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const INTERVAL_STEPS_MS: [u64; 7] = [100, 150, 250, 500, 1_000, 2_000, 5_000];
 
-/// Parsed target router specification (`url` or `label=url`).
+/// Parsed target router specification (`url`, `label=url`, or `label=url,admin=admin_url`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetSpec {
     pub label: String,
     pub url: String,
+    pub admin_url: Option<String>,
 }
 
 /// Configuration for `iris top`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TopConfig {
     pub urls: Vec<String>,
     pub interval_ms: u64,
     pub once: bool,
     pub no_color: bool,
+    pub admin_token: Option<String>,
 }
 
-/// Parse an `iris top` target (`http://host:port`, `host:port`, or `label=http://host:port`).
+impl fmt::Debug for TopConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TopConfig")
+            .field("urls", &self.urls)
+            .field("interval_ms", &self.interval_ms)
+            .field("once", &self.once)
+            .field("no_color", &self.no_color)
+            .field(
+                "admin_token",
+                &self.admin_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Parse an `iris top` target (`http://host:port`, `host:port`, or
+/// `label=http://host:port[,admin=http://host:port]`).
 pub fn parse_target_spec(raw: &str) -> Result<TargetSpec, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("target URL cannot be empty".to_owned());
     }
-    let (explicit_label, url_raw) = if let Some((lhs, rhs)) = trimmed.split_once('=') {
-        if !lhs.contains("://") && !lhs.contains('/') {
+    let mut segments = trimmed.split(',');
+    let head = segments.next().unwrap_or("").trim();
+    if head.is_empty() {
+        return Err(format!("missing target URL in '{raw}'"));
+    }
+
+    let mut admin_url: Option<String> = None;
+    for seg in segments {
+        let part = seg.trim();
+        if part.is_empty() {
+            return Err(format!("empty option segment in '{raw}'"));
+        }
+        let Some((k, v)) = part.split_once('=') else {
+            return Err(format!(
+                "invalid target option '{part}' in '{raw}': expected `admin=<url>`"
+            ));
+        };
+        match k.trim() {
+            "admin" => {
+                if admin_url.is_some() {
+                    return Err(format!("duplicate `admin=` option in '{raw}'"));
+                }
+                admin_url = Some(normalize_target_url(v.trim())?);
+            }
+            other => {
+                return Err(format!(
+                    "unknown target option '{other}' in '{raw}': only `admin=<url>` is supported"
+                ));
+            }
+        }
+    }
+
+    let (explicit_label, url_raw) = if let Some((lhs, rhs)) = head.split_once('=') {
+        if !lhs.contains("://") && !lhs.contains('/') && !lhs.contains('?') && !lhs.contains('#') {
             let label = lhs.trim();
             if label.is_empty() {
                 return Err(format!("empty target label in '{raw}'"));
             }
             (Some(label.to_owned()), rhs.trim())
         } else {
-            (None, trimmed)
+            (None, head)
         }
     } else {
-        (None, trimmed)
+        (None, head)
     };
     let url = normalize_target_url(url_raw)?;
     let label = match explicit_label {
@@ -67,7 +119,11 @@ pub fn parse_target_spec(raw: &str) -> Result<TargetSpec, String> {
             .and_then(|u| u.authority().map(|a| a.as_str().to_owned()))
             .unwrap_or_else(|| url.clone()),
     };
-    Ok(TargetSpec { label, url })
+    Ok(TargetSpec {
+        label,
+        url,
+        admin_url,
+    })
 }
 
 /// Normalize a user-supplied router URL (`http://host:port`, `http://host:port/`, or `host:port`).
@@ -76,17 +132,23 @@ pub fn normalize_target_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("target URL cannot be empty".to_owned());
     }
-    if trimmed.starts_with("https://") {
+    if trimmed.contains('#') {
         return Err(format!(
-            "unsupported URL scheme in '{trimmed}': iris top uses plain HTTP/1.1 (`http://`)"
+            "invalid target URL '{raw}': URL fragments ('#') are not allowed"
         ));
     }
-    let with_scheme = if trimmed.starts_with("http://") {
-        trimmed.to_owned()
-    } else if trimmed.contains("://") {
-        return Err(format!(
-            "unsupported URL scheme in '{trimmed}': expected `http://host:port`"
-        ));
+    let with_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("https") {
+            return Err(format!(
+                "unsupported URL scheme in '{trimmed}': iris top uses plain HTTP/1.1 (`http://`)"
+            ));
+        }
+        if !scheme.eq_ignore_ascii_case("http") {
+            return Err(format!(
+                "unsupported URL scheme in '{trimmed}': expected `http://host:port`"
+            ));
+        }
+        format!("http://{rest}")
     } else {
         format!("http://{trimmed}")
     };
@@ -112,6 +174,16 @@ pub fn normalize_target_url(raw: &str) -> Result<String, String> {
     {
         return Err(format!(
             "invalid target URL '{raw}': missing host (expected `http://host:port`)"
+        ));
+    }
+    if uri.query().is_some() {
+        return Err(format!(
+            "invalid target URL '{raw}': query strings ('?') are not allowed"
+        ));
+    }
+    if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return Err(format!(
+            "invalid target URL '{raw}': embedded URL userinfo ('@') is not allowed"
         ));
     }
     Ok(cleaned)
@@ -647,12 +719,91 @@ impl SortMode {
     }
 }
 
+/// Sort backends consistently for both rendering and `↑`/`↓` interactive selection.
+pub fn ordered_backends<'a>(
+    snap: &'a StatusSnapshot,
+    sort_mode: SortMode,
+) -> Vec<(usize, &'a BackendStatus)> {
+    let mut ordered: Vec<(usize, &'a BackendStatus)> = snap.backends.iter().enumerate().collect();
+    match sort_mode {
+        SortMode::Config => {}
+        SortMode::Load => {
+            ordered.sort_by(|(_, a), (_, b)| {
+                b.effective_active()
+                    .cmp(&a.effective_active())
+                    .then_with(|| b.inflight_prefill_tokens.cmp(&a.inflight_prefill_tokens))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        SortMode::Weight => {
+            ordered.sort_by(|(_, a), (_, b)| {
+                b.weight.total_cmp(&a.weight).then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        SortMode::Id => {
+            ordered.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+        }
+    }
+    ordered
+}
+
+/// Visual severity for transient operator notices in `iris top`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Transient status toast shown along the bottom border of the backends table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionNotice {
+    pub kind: NoticeKind,
+    pub text: String,
+    pub expires_at: Option<Instant>,
+}
+
+/// Interactive action emitted by [`TopApp::handle_key_action`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopAction {
+    None,
+    Quit,
+    ToggleBackendDrain {
+        target_idx: usize,
+        admin_url: String,
+        backend_id: String,
+        /// `true` = drain (turn OFF), `false` = undrain (turn ON).
+        drain: bool,
+        clear_prefix: bool,
+    },
+}
+
+/// Parsed response from `POST /admin/backends/{id}/{drain|undrain}` matching `BackendDrainStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendToggleResult {
+    pub id: String,
+    pub draining: bool,
+    #[serde(default)]
+    pub health: Option<HealthState>,
+    #[serde(default)]
+    pub inflight_requests: usize,
+    #[serde(default)]
+    pub healthy_backends: Option<usize>,
+    #[serde(default)]
+    pub draining_backends: Option<usize>,
+    #[serde(default)]
+    pub prefix_cleared: bool,
+}
+
 /// Per-cluster state retained across tab switches in multi-URL `iris top`.
 #[derive(Debug, Clone)]
 pub struct TargetState {
     pub label: String,
     pub url: String,
+    pub admin_url: Option<String>,
     pub snapshot: Option<StatusSnapshot>,
+    pub selected_backend_id: Option<String>,
     pub connected: bool,
     pub last_error: Option<String>,
     pub poll_count: u64,
@@ -664,7 +815,9 @@ impl TargetState {
         Self {
             label: spec.label,
             url: spec.url,
+            admin_url: spec.admin_url,
             snapshot: None,
+            selected_backend_id: None,
             connected: false,
             last_error: None,
             poll_count: 0,
@@ -672,8 +825,19 @@ impl TargetState {
         }
     }
 
+    pub fn effective_admin_url(&self) -> &str {
+        self.admin_url.as_deref().unwrap_or(&self.url)
+    }
+
     pub fn apply_snapshot(&mut self, snap: StatusSnapshot) {
         self.history.push_snapshot(&snap);
+        let still_exists = self
+            .selected_backend_id
+            .as_deref()
+            .is_some_and(|id| snap.backends.iter().any(|b| b.id == id));
+        if !still_exists {
+            self.selected_backend_id = None;
+        }
         self.snapshot = Some(snap);
         self.connected = true;
         self.last_error = None;
@@ -696,6 +860,7 @@ pub struct TopApp {
     pub compact_mode: bool,
     pub sort_mode: SortMode,
     pub snapshot: Option<StatusSnapshot>,
+    pub selected_backend_id: Option<String>,
     pub connected: bool,
     pub last_error: Option<String>,
     pub poll_count: u64,
@@ -703,6 +868,7 @@ pub struct TopApp {
     pub targets: Vec<TargetState>,
     pub active_target: usize,
     pub once_mode: bool,
+    pub notice: Option<ActionNotice>,
 }
 
 impl TopApp {
@@ -716,6 +882,7 @@ impl TopApp {
             vec![TargetSpec {
                 label,
                 url: target_url,
+                admin_url: None,
             }],
             interval_ms,
             no_color,
@@ -727,6 +894,7 @@ impl TopApp {
             vec![TargetState::new(TargetSpec {
                 label: "127.0.0.1:8052".to_owned(),
                 url: DEFAULT_TOP_URL.to_owned(),
+                admin_url: None,
             })]
         } else {
             specs.into_iter().map(TargetState::new).collect()
@@ -740,6 +908,7 @@ impl TopApp {
             compact_mode: false,
             sort_mode: SortMode::Config,
             snapshot: None,
+            selected_backend_id: None,
             connected: false,
             last_error: None,
             poll_count: 0,
@@ -747,6 +916,7 @@ impl TopApp {
             targets,
             active_target: 0,
             once_mode: false,
+            notice: None,
         }
     }
 
@@ -754,10 +924,203 @@ impl TopApp {
         if let Some(slot) = self.targets.get(self.active_target) {
             self.target_url = slot.url.clone();
             self.snapshot = slot.snapshot.clone();
+            self.selected_backend_id = slot.selected_backend_id.clone();
             self.connected = slot.connected;
             self.last_error = slot.last_error.clone();
             self.poll_count = slot.poll_count;
             self.history = slot.history.clone();
+        }
+    }
+
+    pub fn set_notice(&mut self, kind: NoticeKind, text: String, ttl: Option<Duration>) {
+        self.notice = Some(ActionNotice {
+            kind,
+            text,
+            expires_at: ttl.map(|d| Instant::now() + d),
+        });
+    }
+
+    pub fn clear_expired_notice(&mut self) {
+        if self
+            .notice
+            .as_ref()
+            .and_then(|n| n.expires_at)
+            .is_some_and(|exp| Instant::now() >= exp)
+        {
+            self.notice = None;
+        }
+    }
+
+    pub fn selected_backend(&self) -> Option<&BackendStatus> {
+        let snap = self.snapshot.as_ref()?;
+        if let Some(id) = self.selected_backend_id.as_deref()
+            && let Some(found) = snap.backends.iter().find(|b| b.id == id)
+        {
+            return Some(found);
+        }
+        ordered_backends(snap, self.sort_mode)
+            .first()
+            .map(|(_, b)| *b)
+    }
+
+    pub fn select_next_backend(&mut self) {
+        self.step_backend_selection(true);
+    }
+
+    pub fn select_prev_backend(&mut self) {
+        self.step_backend_selection(false);
+    }
+
+    fn step_backend_selection(&mut self, forward: bool) {
+        let next_id = {
+            let Some(snap) = self.snapshot.as_ref() else {
+                return;
+            };
+            let ordered = ordered_backends(snap, self.sort_mode);
+            if ordered.is_empty() {
+                return;
+            }
+            let cur_pos = self
+                .selected_backend_id
+                .as_deref()
+                .and_then(|id| ordered.iter().position(|(_, b)| b.id == id))
+                .unwrap_or(0);
+            let next_pos = if forward {
+                (cur_pos + 1) % ordered.len()
+            } else {
+                (cur_pos + ordered.len() - 1) % ordered.len()
+            };
+            ordered[next_pos].1.id.clone()
+        };
+        if let Some(slot) = self.targets.get_mut(self.active_target) {
+            slot.selected_backend_id = Some(next_id.clone());
+        }
+        self.selected_backend_id = Some(next_id);
+    }
+
+    pub fn apply_toggle_result(
+        &mut self,
+        target_idx: usize,
+        backend_id: &str,
+        clear_prefix: bool,
+        res: Result<BackendToggleResult, String>,
+    ) {
+        const NOTICE_TTL: Duration = Duration::from_secs(5);
+        let cluster_prefix = if self.targets.len() > 1 {
+            self.targets
+                .get(target_idx)
+                .map(|t| format!("[{}] ", t.label))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        match res {
+            Ok(info) => {
+                let mut remaining_active: Option<usize> = info.healthy_backends;
+                if let Some(slot) = self.targets.get_mut(target_idx)
+                    && let Some(ref mut snap) = slot.snapshot
+                {
+                    if let Some(b) = snap.backends.iter_mut().find(|b| b.id == info.id) {
+                        b.draining = info.draining;
+                        if let Some(h) = info.health {
+                            b.health = h;
+                        }
+                    }
+                    snap.draining_backends = info
+                        .draining_backends
+                        .unwrap_or_else(|| snap.backends.iter().filter(|b| b.draining).count());
+                    let computed_active = snap
+                        .backends
+                        .iter()
+                        .filter(|b| !b.draining && b.health == HealthState::Healthy)
+                        .count();
+                    let active = info.healthy_backends.unwrap_or(computed_active);
+                    snap.healthy_backends = active;
+                    remaining_active = Some(active);
+                }
+                if target_idx == self.active_target {
+                    self.load_active_from_slot();
+                }
+
+                let cleared = info.prefix_cleared || (clear_prefix && info.draining);
+                if info.draining {
+                    if remaining_active == Some(0) {
+                        let extra = if cleared { ", prefix cleared" } else { "" };
+                        self.set_notice(
+                            NoticeKind::Warning,
+                            format!(
+                                "⚠ {cluster_prefix}{} → OFF (draining{extra}) — 0 active backends left!",
+                                info.id
+                            ),
+                            Some(NOTICE_TTL),
+                        );
+                    } else if cleared && info.inflight_requests > 0 {
+                        self.set_notice(
+                            NoticeKind::Success,
+                            format!(
+                                "✓ {cluster_prefix}{} → OFF (draining {} in-flight, prefix LRU cleared)",
+                                info.id, info.inflight_requests
+                            ),
+                            Some(NOTICE_TTL),
+                        );
+                    } else if cleared {
+                        self.set_notice(
+                            NoticeKind::Success,
+                            format!(
+                                "✓ {cluster_prefix}{} → OFF (draining, prefix LRU cleared)",
+                                info.id
+                            ),
+                            Some(NOTICE_TTL),
+                        );
+                    } else if info.inflight_requests > 0 {
+                        self.set_notice(
+                            NoticeKind::Success,
+                            format!(
+                                "✓ {cluster_prefix}{} → OFF (draining {} in-flight)",
+                                info.id, info.inflight_requests
+                            ),
+                            Some(NOTICE_TTL),
+                        );
+                    } else {
+                        self.set_notice(
+                            NoticeKind::Success,
+                            format!("✓ {cluster_prefix}{} → OFF (draining)", info.id),
+                            Some(NOTICE_TTL),
+                        );
+                    }
+                } else {
+                    match info.health {
+                        Some(HealthState::Unhealthy) => self.set_notice(
+                            NoticeKind::Warning,
+                            format!(
+                                "⚠ {cluster_prefix}{} → ON (undrained, currently unhealthy)",
+                                info.id
+                            ),
+                            Some(NOTICE_TTL),
+                        ),
+                        Some(HealthState::Sleeping) => self.set_notice(
+                            NoticeKind::Warning,
+                            format!(
+                                "⚠ {cluster_prefix}{} → ON (undrained, currently sleeping)",
+                                info.id
+                            ),
+                            Some(NOTICE_TTL),
+                        ),
+                        _ => self.set_notice(
+                            NoticeKind::Success,
+                            format!("✓ {cluster_prefix}{} → ON (active)", info.id),
+                            Some(NOTICE_TTL),
+                        ),
+                    }
+                }
+            }
+            Err(err) => {
+                self.set_notice(
+                    NoticeKind::Error,
+                    format!("✗ {cluster_prefix}{backend_id}: {err}"),
+                    Some(Duration::from_secs(7)),
+                );
+            }
         }
     }
 
@@ -830,16 +1193,30 @@ impl TopApp {
 
     /// Process a key event. Returns `true` when the user requested exit.
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        matches!(self.handle_key_action(key), TopAction::Quit)
+    }
+
+    /// Process a key event and return any interactive command (quit or drain/undrain toggle).
+    pub fn handle_key_action(&mut self, key: KeyEvent) -> TopAction {
         if key.kind != KeyEventKind::Press {
-            return false;
+            return TopAction::None;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
         {
-            return true;
+            return TopAction::Quit;
+        }
+        if key.modifiers.intersects(
+            KeyModifiers::CONTROL
+                | KeyModifiers::ALT
+                | KeyModifiers::SUPER
+                | KeyModifiers::HYPER
+                | KeyModifiers::META,
+        ) {
+            return TopAction::None;
         }
         match key.code {
-            KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => return true,
+            KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => return TopAction::Quit,
             KeyCode::Tab | KeyCode::Char(']') => {
                 self.next_target();
             }
@@ -849,6 +1226,41 @@ impl TopApp {
             KeyCode::Char(c @ '1'..='9') => {
                 let idx = (c as usize) - ('1' as usize);
                 self.select_target(idx);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.select_next_backend();
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.select_prev_backend();
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                let clear_prefix = matches!(key.code, KeyCode::Char('D'));
+                let Some(selected) = self.selected_backend() else {
+                    self.set_notice(
+                        NoticeKind::Warning,
+                        "No backend available to toggle".to_owned(),
+                        Some(Duration::from_secs(3)),
+                    );
+                    return TopAction::None;
+                };
+                let backend_id = selected.id.clone();
+                let drain = if clear_prefix {
+                    true
+                } else {
+                    !selected.draining
+                };
+                let admin_url = self
+                    .targets
+                    .get(self.active_target)
+                    .map(|t| t.effective_admin_url().to_owned())
+                    .unwrap_or_else(|| self.target_url.clone());
+                return TopAction::ToggleBackendDrain {
+                    target_idx: self.active_target,
+                    admin_url,
+                    backend_id,
+                    drain,
+                    clear_prefix,
+                };
             }
             KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char(' ') => {
                 self.paused = !self.paused;
@@ -876,8 +1288,93 @@ impl TopApp {
             }
             _ => {}
         }
-        false
+        TopAction::None
     }
+}
+
+/// Toggle a backend's availability via `POST /admin/backends/{id}/{drain|undrain}`.
+pub async fn post_backend_drain(
+    client: &HttpClient,
+    admin_base_url: &str,
+    backend_id: &str,
+    drain: bool,
+    clear_prefix: bool,
+    admin_token: Option<&str>,
+    timeout: Duration,
+) -> Result<BackendToggleResult, String> {
+    validate_backend_id(backend_id)?;
+    let action = if drain { "drain" } else { "undrain" };
+    let query = if drain && clear_prefix {
+        "?clear_prefix=true"
+    } else {
+        ""
+    };
+    let base = admin_base_url.trim_end_matches('/');
+    let url = format!("{base}/admin/backends/{backend_id}/{action}{query}");
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(&url)
+        .header(ACCEPT, HeaderValue::from_static("application/json"));
+
+    if let Some(token) = admin_token {
+        let hv = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| "admin token contains invalid HTTP header characters".to_owned())?;
+        builder = builder.header(AUTHORIZATION, hv);
+    }
+
+    let req = builder
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| format!("request build error: {e}"))?;
+
+    let resp = tokio::time::timeout(timeout, client.request(req))
+        .await
+        .map_err(|_| format!("timeout after {}ms", timeout.as_millis()))?
+        .map_err(|e| format!("connect error: {e}"))?;
+
+    let status = resp.status();
+    let collected = tokio::time::timeout(timeout, resp.into_body().collect())
+        .await
+        .map_err(|_| "body read timeout".to_owned())?
+        .map_err(|e| format!("body read error: {e}"))?;
+    let body = collected.to_bytes();
+
+    if status == StatusCode::UNAUTHORIZED {
+        return Err("unauthorized (401) — check IRIS_ADMIN_TOKEN / --admin-token-file".to_owned());
+    }
+    if status == StatusCode::FORBIDDEN {
+        return Err("forbidden (403) — admin requires loopback or bearer token".to_owned());
+    }
+    if status == StatusCode::NOT_FOUND {
+        let server_msg = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_owned));
+        if server_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("Admin endpoints are disabled"))
+        {
+            return Err(
+                "admin disabled on router — configure --admin-token-file or target `,admin=URL`"
+                    .to_owned(),
+            );
+        }
+        return Err(server_msg.unwrap_or_else(|| "not found (404)".to_owned()));
+    }
+    if !status.is_success() {
+        let server_msg = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_owned));
+        return Err(server_msg.unwrap_or_else(|| format!("HTTP {status}")));
+    }
+
+    let parsed = serde_json::from_slice::<BackendToggleResult>(&body)
+        .map_err(|e| format!("invalid admin response JSON: {e}"))?;
+    if parsed.id != backend_id {
+        return Err(format!(
+            "admin response backend mismatch: expected '{backend_id}', got '{}'",
+            parsed.id
+        ));
+    }
+    Ok(parsed)
 }
 
 /// Build a lightweight HTTP/1.1 client reusing `hyper` + `hyper-util`.

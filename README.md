@@ -117,8 +117,12 @@ Built into the default `tui` feature (enabled by default; disable with `--no-def
 # Single cluster (defaults to http://127.0.0.1:8052, 250 ms refresh)
 iris top http://192.0.2.10:8055
 
-# Multi-cluster monitoring with parallel polling and Tab / 1-9 switching
-iris top funnel=http://192.0.2.10:8055 pair=http://192.0.2.10:8052 spark=http://192.0.2.20:8050
+# Multi-cluster monitoring with parallel polling, Tab / 1-9 switching, and live node drain/undrain (`↑/↓` + `d`/`D`)
+iris top --admin-token-file ~/.iris-admin.token \
+  funnel=http://192.0.2.10:8055 pair=http://192.0.2.10:8052 spark=http://192.0.2.20:8050
+
+# Or point a target at a separate loopback/SSH-tunneled admin listener (no token needed on loopback)
+iris top funnel=http://127.0.0.1:8055,admin=http://127.0.0.1:9055
 
 # Single colorful ANSI frame directly to stdout (great for SSH/CI/scripts)
 iris top http://192.0.2.10:8055 --once
@@ -129,10 +133,13 @@ iris top http://192.0.2.10:8055 --once --no-color
 
 | Option / Hotkey | Behavior |
 | --- | --- |
-| `[URL...]` | One or more target `iris` URLs (`http://host:port`, `host:port`, or `label=http://host:port`; default `http://127.0.0.1:8052`) |
+| `[URL...]` | One or more target `iris` URLs (`http://host:port`, `host:port`, or `label=http://host:port[,admin=http://host:port]`; default `http://127.0.0.1:8052`) |
+| `--admin-token-file <PATH>` | Admin bearer token file for interactive `d`/`D` drain/undrain (overridden by `IRIS_ADMIN_TOKEN`; falls back to `IRIS_ADMIN_TOKEN_FILE`) |
 | `--interval-ms <MS>` | Poll interval in milliseconds, clamped to `100..=10000` (default `250`) |
 | `--once` | Fetch one snapshot per target in parallel, print ANSI frame(s) to stdout, and exit |
 | `--no-color` | Disable ANSI colors (also respects `NO_COLOR`) |
+| `↑` / `↓` · `j` / `k` | Select a backend in the active cluster (`▸` cursor follows backend ID across sorts) |
+| `d` · `D` | Toggle the selected backend OFF (`drain`) / ON (`undrain`); `D` drains and clears its warm prefix LRU (`?clear_prefix=true`) |
 | `Tab` / `Shift-Tab` · `[` / `]` · `1`–`9` | Switch active cluster tab (preserving per-cluster sparkline history) |
 | `q` / `Esc` / `Ctrl-C` | Quit cleanly and restore terminal state |
 | `p` / `Space` | Pause / resume polling |

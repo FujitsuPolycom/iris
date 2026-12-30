@@ -71,12 +71,16 @@ pub fn validate_backend_id(id: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err("empty backend name".to_owned());
     }
-    if id
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '%'))
-    {
+    if matches!(id, "." | "..") {
         return Err(format!(
-            "invalid backend name '{id}': whitespace, control characters, and '/', '?', '#', '%' are not allowed"
+            "invalid backend name '{id}': dot-segment names '.' and '..' are not allowed"
+        ));
+    }
+    if id.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%' | ';')
+    }) {
+        return Err(format!(
+            "invalid backend name '{id}': whitespace, control characters, and '/', '\\', '?', '#', '%', ';' are not allowed"
         ));
     }
     Ok(())

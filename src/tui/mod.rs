@@ -53,21 +53,23 @@ async fn poll_urls_parallel(
     urls: Vec<String>,
     timeout: Duration,
 ) -> Vec<Result<StatusSnapshot, String>> {
-    let mut handles = Vec::with_capacity(urls.len());
-    for url in urls {
+    let count = urls.len();
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, url) in urls.into_iter().enumerate() {
         let client = client.clone();
-        handles.push(tokio::spawn(async move {
-            fetch_status(&client, &url, timeout).await
-        }));
+        set.spawn(async move { (idx, fetch_status(&client, &url, timeout).await) });
     }
-    let mut out = Vec::with_capacity(handles.len());
-    for h in handles {
-        match h.await {
-            Ok(res) => out.push(res),
-            Err(e) => out.push(Err(format!("poll task error: {e}"))),
+    let mut out: Vec<Option<Result<StatusSnapshot, String>>> = vec![None; count];
+    while let Some(res) = set.join_next().await {
+        if let Ok((idx, outcome)) = res
+            && let Some(slot) = out.get_mut(idx)
+        {
+            *slot = Some(outcome);
         }
     }
-    out
+    out.into_iter()
+        .map(|slot| slot.unwrap_or_else(|| Err("poll task error".to_owned())))
+        .collect()
 }
 
 /// Entry point for `iris top`.
@@ -84,6 +86,7 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
 
     let interval_ms = clamp_interval_ms(cfg.interval_ms);
     let no_color = resolve_no_color(cfg.no_color);
+    let admin_token = cfg.admin_token;
     let timeout = Duration::from_secs(3);
     let client = build_http_client(timeout);
     let mut app = TopApp::new_multi(specs, interval_ms, no_color);
@@ -158,12 +161,15 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
             target_urls.clone(),
             timeout,
         )));
+    type ActionTaskResult = (usize, String, bool, Result<BackendToggleResult, String>);
+    let mut inflight_action: Option<tokio::task::JoinHandle<ActionTaskResult>> = None;
     let mut next_poll_at = tokio::time::Instant::now() + Duration::from_millis(app.interval_ms);
 
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
     loop {
+        app.clear_expired_notice();
         terminal.draw(|f| draw(f, &app))?;
 
         tokio::select! {
@@ -187,6 +193,39 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 next_poll_at = tokio::time::Instant::now() + Duration::from_millis(app.interval_ms);
             }
+            res = async {
+                match inflight_action.as_mut() {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                inflight_action = None;
+                match res {
+                    Ok((target_idx, backend_id, clear_prefix, outcome)) => {
+                        let ok = outcome.is_ok();
+                        app.apply_toggle_result(target_idx, &backend_id, clear_prefix, outcome);
+                        if ok {
+                            // Abort any pre-toggle in-flight poll so stale pre-toggle state
+                            // cannot overwrite the toggle, and refresh immediately (even if paused).
+                            if let Some(stale) = inflight_poll.take() {
+                                stale.abort();
+                            }
+                            inflight_poll = Some(tokio::spawn(poll_urls_parallel(
+                                client.clone(),
+                                target_urls.clone(),
+                                timeout,
+                            )));
+                        }
+                    }
+                    Err(e) => {
+                        app.set_notice(
+                            NoticeKind::Error,
+                            format!("✗ action task failed: {e}"),
+                            Some(Duration::from_secs(7)),
+                        );
+                    }
+                }
+            }
             _ = tokio::time::sleep_until(next_poll_at), if !app.paused && inflight_poll.is_none() => {
                 inflight_poll = Some(tokio::spawn(poll_urls_parallel(
                     client.clone(),
@@ -201,9 +240,50 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
                         Event::Key(key) => {
                             let prev_interval = app.interval_ms;
                             let was_paused = app.paused;
-                            if app.handle_key(key) {
-                                should_quit = true;
-                                break;
+                            match app.handle_key_action(key) {
+                                TopAction::Quit => {
+                                    should_quit = true;
+                                    break;
+                                }
+                                TopAction::ToggleBackendDrain {
+                                    target_idx,
+                                    admin_url,
+                                    backend_id,
+                                    drain,
+                                    clear_prefix,
+                                } => {
+                                    if inflight_action.is_some() {
+                                        app.set_notice(
+                                            NoticeKind::Info,
+                                            "⏳ Waiting for previous action to finish...".to_owned(),
+                                            Some(Duration::from_secs(2)),
+                                        );
+                                    } else {
+                                        let verb = if drain { "Draining" } else { "Enabling" };
+                                        app.set_notice(
+                                            NoticeKind::Info,
+                                            format!("⏳ {verb} {backend_id}..."),
+                                            None,
+                                        );
+                                        let client_c = client.clone();
+                                        let token_c = admin_token.clone();
+                                        let bid_c = backend_id.clone();
+                                        inflight_action = Some(tokio::spawn(async move {
+                                            let res = post_backend_drain(
+                                                &client_c,
+                                                &admin_url,
+                                                &bid_c,
+                                                drain,
+                                                clear_prefix,
+                                                token_c.as_deref(),
+                                                timeout,
+                                            )
+                                            .await;
+                                            (target_idx, bid_c, clear_prefix, res)
+                                        }));
+                                    }
+                                }
+                                TopAction::None => {}
                             }
                             if app.interval_ms != prev_interval || (was_paused && !app.paused) {
                                 next_poll_at = tokio::time::Instant::now()
@@ -222,6 +302,9 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(handle) = inflight_poll {
+        handle.abort();
+    }
+    if let Some(handle) = inflight_action {
         handle.abort();
     }
     Ok(())

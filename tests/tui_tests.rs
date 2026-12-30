@@ -575,10 +575,12 @@ fn v04_target_specs_latency_formatting_draining_ttft_and_multi_url_tabs() {
             TargetSpec {
                 label: "funnel".to_owned(),
                 url: "http://192.0.2.10:8055".to_owned(),
+                admin_url: None,
             },
             TargetSpec {
                 label: "spark".to_owned(),
                 url: "http://192.0.2.20:8050".to_owned(),
+                admin_url: None,
             },
         ],
         250,
@@ -684,4 +686,326 @@ fn v04_target_specs_latency_formatting_draining_ttft_and_multi_url_tabs() {
     assert_eq!(iris::tui::format_tok_rate(1_500_000.0), "1.50M");
     assert_eq!(iris::tui::format_tok_rate(25_400_000.0), "25.4M");
     assert_eq!(iris::tui::format_tok_rate(2_500_000_000.0), "2.50B");
+}
+
+#[tokio::test]
+async fn interactive_backend_selection_and_live_drain_undrain_toggle() {
+    use iris::proxy::{ProxyConfig, ProxyState, serve_with_admin};
+    use iris::router::{Router, RouterConfig, parse_backend_spec};
+    use iris::tui::{
+        NoticeKind, TopAction, build_http_client, fetch_status, parse_target_spec,
+        post_backend_drain,
+    };
+
+    // 1. TargetSpec `,admin=` parsing, IPv6, case-insensitive HTTP, and invalid URL rejection.
+    let spec_admin =
+        parse_target_spec("funnel=http://192.0.2.10:8055,admin=127.0.0.1:9055/").unwrap();
+    assert_eq!(spec_admin.label, "funnel");
+    assert_eq!(spec_admin.url, "http://192.0.2.10:8055");
+    assert_eq!(
+        spec_admin.admin_url.as_deref(),
+        Some("http://127.0.0.1:9055")
+    );
+
+    let bare_admin = parse_target_spec("127.0.0.1:8055,admin=HTTP://[::1]:9055/").unwrap();
+    assert_eq!(bare_admin.label, "127.0.0.1:8055");
+    assert_eq!(bare_admin.url, "http://127.0.0.1:8055");
+    assert_eq!(bare_admin.admin_url.as_deref(), Some("http://[::1]:9055"));
+
+    assert!(parse_target_spec("127.0.0.1:8055,bad=127.0.0.1:9055").is_err());
+    assert!(parse_target_spec("127.0.0.1:8055,admin=a,admin=b").is_err());
+    assert!(parse_target_spec("127.0.0.1:8055,").is_err());
+    assert!(parse_target_spec("127.0.0.1:8055?foo=bar").is_err());
+    assert!(parse_target_spec("http://127.0.0.1:8055?a=1").is_err());
+    assert!(parse_target_spec("http://127.0.0.1:8055#frag").is_err());
+    assert!(parse_target_spec("http://user:pass@127.0.0.1:8055").is_err());
+    assert!(parse_target_spec("https://127.0.0.1:8055").is_err());
+
+    // TopConfig Debug output must redact admin_token.
+    let dbg_cfg = format!(
+        "{:?}",
+        iris::tui::TopConfig {
+            urls: vec!["http://127.0.0.1:8055".to_owned()],
+            interval_ms: 250,
+            once: false,
+            no_color: true,
+            admin_token: Some("super-secret-value-xyz".to_owned()),
+        }
+    );
+    assert!(dbg_cfg.contains("[REDACTED]"));
+    assert!(!dbg_cfg.contains("super-secret-value-xyz"));
+
+    // Empty `{}` JSON must NOT deserialize as a valid BackendToggleResult.
+    assert!(serde_json::from_str::<iris::tui::BackendToggleResult>("{}").is_err());
+
+    // 2. Spin up a real local iris server with bearer-token admin auth on main listener.
+    let specs = vec![
+        parse_backend_spec("pair-a=http://127.0.0.1:19101,weight=5", 0).unwrap(),
+        parse_backend_spec("pair-b=http://127.0.0.1:19102,weight=1", 1).unwrap(),
+    ];
+    let router = Router::new(specs, RouterConfig::default()).unwrap();
+    let state = ProxyState::new(
+        router,
+        ProxyConfig {
+            metrics_interval: Duration::ZERO,
+            admin_token: Some("tui-secret-token-0123456789".to_owned()),
+            ..Default::default()
+        },
+    );
+    let main_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let main_addr = main_listener.local_addr().unwrap();
+    let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let _ = serve_with_admin(
+            main_listener,
+            None,
+            state,
+            async move {
+                let _ = shut_rx.await;
+            },
+            std::future::pending(),
+        )
+        .await;
+    });
+
+    let base_url = format!("http://{main_addr}");
+    let client = build_http_client(Duration::from_secs(2));
+
+    // Hostile/traversal backend IDs are rejected locally before issuing HTTP requests.
+    for bad_id in ["", ".", "..", "a/b", "a?b", "a#b", "a%2fb", "a\\b", "a;b"] {
+        assert!(
+            post_backend_drain(
+                &client,
+                &base_url,
+                bad_id,
+                true,
+                false,
+                Some("tui-secret-token-0123456789"),
+                Duration::from_secs(2),
+            )
+            .await
+            .is_err(),
+            "backend id '{bad_id}' should be rejected"
+        );
+    }
+
+    let snap = fetch_status(&client, &base_url, Duration::from_secs(2))
+        .await
+        .expect("fetch /status");
+
+    let mut app = TopApp::new(base_url.clone(), 250, true);
+    app.apply_snapshot(snap.clone());
+    assert_eq!(
+        app.selected_backend().map(|b| b.id.as_str()),
+        Some("pair-a")
+    );
+
+    // Interactive render shows cursor `▸` and contextual `[d] turn pair-a OFF` (and narrow `[D] clr`).
+    let frame_init = render_once_frame(&app, 120, 28);
+    assert!(frame_init.contains("▸● pair-a"));
+    assert!(frame_init.contains("turn pair-a OFF"));
+    let narrow_init = render_once_frame(&app, 80, 24);
+    assert!(narrow_init.contains("[D] clr"));
+
+    // `--once` mode suppresses interactive selection cursor and footer hints.
+    app.once_mode = true;
+    let frame_once = render_once_frame(&app, 120, 28);
+    assert!(!frame_once.contains("▸"));
+    assert!(!frame_once.contains("turn pair-a OFF"));
+    app.once_mode = false;
+
+    // Arrow Down moves cursor from default first row (`pair-a`) to `pair-b`, and cursor stays pinned by ID across sort changes.
+    assert_eq!(
+        app.handle_key_action(key_press(KeyCode::Down)),
+        TopAction::None
+    );
+    assert_eq!(app.selected_backend_id.as_deref(), Some("pair-b"));
+    assert_eq!(
+        app.handle_key_action(key_press(KeyCode::Char('s'))),
+        TopAction::None
+    );
+    assert_eq!(app.selected_backend_id.as_deref(), Some("pair-b"));
+
+    // Ctrl+D, Super+D, and Meta+D must NOT trigger a drain toggle.
+    for mods in [
+        KeyModifiers::CONTROL,
+        KeyModifiers::SUPER,
+        KeyModifiers::META,
+    ] {
+        let ev = KeyEvent::new_with_kind(KeyCode::Char('d'), mods, KeyEventKind::Press);
+        assert_eq!(app.handle_key_action(ev), TopAction::None);
+    }
+
+    // Pressing `d` on `pair-b` requests draining `pair-b`.
+    let action = app.handle_key_action(key_press(KeyCode::Char('d')));
+    assert_eq!(
+        action,
+        TopAction::ToggleBackendDrain {
+            target_idx: 0,
+            admin_url: base_url.clone(),
+            backend_id: "pair-b".to_owned(),
+            drain: true,
+            clear_prefix: false,
+        }
+    );
+
+    // Missing token returns a clear 401 error without leaking secrets.
+    let err_unauth = post_backend_drain(
+        &client,
+        &base_url,
+        "pair-b",
+        true,
+        false,
+        None,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap_err();
+    assert!(err_unauth.contains("401"));
+    app.apply_toggle_result(0, "pair-b", false, Err(err_unauth));
+    assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Error);
+
+    // Shift+D emits clear_prefix=true; valid bearer token + trailing slash drains `pair-b` and clears prefix cleanly!
+    let shift_d =
+        KeyEvent::new_with_kind(KeyCode::Char('D'), KeyModifiers::SHIFT, KeyEventKind::Press);
+    let act_clear = app.handle_key_action(shift_d);
+    assert_eq!(
+        act_clear,
+        TopAction::ToggleBackendDrain {
+            target_idx: 0,
+            admin_url: base_url.clone(),
+            backend_id: "pair-b".to_owned(),
+            drain: true,
+            clear_prefix: true,
+        }
+    );
+    let drained = post_backend_drain(
+        &client,
+        &format!("{base_url}/"),
+        "pair-b",
+        true,
+        true,
+        Some("tui-secret-token-0123456789"),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("drain+clear should succeed with bearer token");
+    assert_eq!(drained.id, "pair-b");
+    assert!(drained.draining);
+    assert!(drained.prefix_cleared);
+    app.apply_toggle_result(0, "pair-b", true, Ok(drained));
+    assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Success);
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("prefix LRU cleared")
+    );
+    let frame_drained = render_once_frame(&app, 120, 28);
+    assert!(frame_drained.contains("pair-b → OFF"));
+
+    // Pressing `d` again on drained `pair-b` switches to undrain (turn ON).
+    let act_on = app.handle_key_action(key_press(KeyCode::Char('d')));
+    assert_eq!(
+        act_on,
+        TopAction::ToggleBackendDrain {
+            target_idx: 0,
+            admin_url: base_url.clone(),
+            backend_id: "pair-b".to_owned(),
+            drain: false,
+            clear_prefix: false,
+        }
+    );
+
+    // Draining the last remaining active backend (`pair-a`) emits a Warning toast.
+    let drained_last = post_backend_drain(
+        &client,
+        &base_url,
+        "pair-a",
+        true,
+        true,
+        Some("tui-secret-token-0123456789"),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    app.apply_toggle_result(0, "pair-a", true, Ok(drained_last));
+    assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Warning);
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("0 active backends left")
+    );
+
+    // Undrain `pair-b` back ON and verify live `/status` reflects `draining == false`.
+    let undrained = post_backend_drain(
+        &client,
+        &base_url,
+        "pair-b",
+        false,
+        false,
+        Some("tui-secret-token-0123456789"),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert!(!undrained.draining);
+    app.apply_toggle_result(0, "pair-b", false, Ok(undrained));
+    assert!(app.notice.as_ref().unwrap().text.contains("ON (active)"));
+    let snap_after = fetch_status(&client, &base_url, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(snap_after.backends[0].draining);
+    assert!(!snap_after.backends[1].draining);
+
+    // Multi-cluster notice prefixes target label when toggling another cluster, warns on unhealthy undrain,
+    // and handles empty/removed backends cleanly.
+    let mut multi = TopApp::new_multi(
+        vec![
+            TargetSpec {
+                label: "funnel".to_owned(),
+                url: base_url.clone(),
+                admin_url: None,
+            },
+            TargetSpec {
+                label: "spark".to_owned(),
+                url: "http://192.0.2.20:8050".to_owned(),
+                admin_url: None,
+            },
+        ],
+        250,
+        true,
+    );
+    multi.apply_snapshot_for(0, snap);
+    multi.select_target(1);
+    multi.apply_toggle_result(
+        0,
+        "pair-a",
+        false,
+        Ok(iris::tui::BackendToggleResult {
+            id: "pair-a".to_owned(),
+            draining: false,
+            health: Some(HealthState::Unhealthy),
+            inflight_requests: 0,
+            healthy_backends: Some(1),
+            draining_backends: Some(0),
+            prefix_cleared: false,
+        }),
+    );
+    assert_eq!(multi.notice.as_ref().unwrap().kind, NoticeKind::Warning);
+    assert!(multi.notice.as_ref().unwrap().text.contains("[funnel]"));
+    assert!(multi.notice.as_ref().unwrap().text.contains("unhealthy"));
+
+    multi.apply_snapshot_for(1, StatusSnapshot::default());
+    assert_eq!(
+        multi.handle_key_action(key_press(KeyCode::Char('d'))),
+        TopAction::None
+    );
+    assert_eq!(multi.notice.as_ref().unwrap().kind, NoticeKind::Warning);
+
+    let _ = shut_tx.send(());
+    let _ = srv.await;
 }

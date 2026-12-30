@@ -10,8 +10,9 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, 
 
 use crate::metrics::HealthState;
 use crate::tui::model::{
-    BackendStatus, HISTORY_LEN, SortMode, StatusSnapshot, TopApp, format_latency_ms,
-    format_tok_rate, format_tokens, format_uptime, format_weight, render_sparkline,
+    BackendStatus, HISTORY_LEN, NoticeKind, StatusSnapshot, TopApp, format_latency_ms,
+    format_tok_rate, format_tokens, format_uptime, format_weight, ordered_backends,
+    render_sparkline,
 };
 
 /// Iris Prism RGB palette (automatically degrades to `Color::Reset` when `--no-color`).
@@ -797,27 +798,13 @@ fn render_backends_table(
     pal: &Palette,
 ) {
     let wide = !app.compact_mode && area.width >= 112;
-
-    let mut ordered: Vec<(usize, &BackendStatus)> = snap.backends.iter().enumerate().collect();
-    match app.sort_mode {
-        SortMode::Config => {}
-        SortMode::Load => {
-            ordered.sort_by(|(_, a), (_, b)| {
-                b.effective_active()
-                    .cmp(&a.effective_active())
-                    .then_with(|| b.inflight_prefill_tokens.cmp(&a.inflight_prefill_tokens))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-        }
-        SortMode::Weight => {
-            ordered.sort_by(|(_, a), (_, b)| {
-                b.weight.total_cmp(&a.weight).then_with(|| a.id.cmp(&b.id))
-            });
-        }
-        SortMode::Id => {
-            ordered.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
-        }
-    }
+    let interactive = !app.once_mode;
+    let ordered = ordered_backends(snap, app.sort_mode);
+    let selected_id = if interactive {
+        app.selected_backend().map(|b| b.id.as_str())
+    } else {
+        None
+    };
 
     let header_cells: Vec<Cell<'static>> = if wide {
         vec![
@@ -851,6 +838,7 @@ fn render_backends_table(
     let rows: Vec<Row<'static>> = ordered
         .iter()
         .map(|&(orig_idx, b)| {
+            let is_selected = selected_id == Some(b.id.as_str());
             let accent = pal.backend_accent(orig_idx);
             let (dot, dot_color) = if b.draining {
                 ("◌", pal.amber)
@@ -861,11 +849,21 @@ fn render_backends_table(
                     HealthState::Unhealthy => ("●", pal.rose),
                 }
             };
-            let id_limit = if wide { 12 } else { 11 };
-            let id_cell = Cell::from(Line::from(vec![
-                Span::styled(format!("{dot} "), pal.bold(dot_color)),
-                Span::styled(truncate_chars(&b.id, id_limit), pal.bold(accent)),
-            ]));
+            let id_limit = if wide { 12 } else { 10 };
+            let mut id_spans = Vec::with_capacity(3);
+            if interactive {
+                if is_selected {
+                    id_spans.push(Span::styled("▸", pal.bold(pal.cyan)));
+                } else {
+                    id_spans.push(Span::raw(" "));
+                }
+            }
+            id_spans.push(Span::styled(format!("{dot} "), pal.bold(dot_color)));
+            id_spans.push(Span::styled(
+                truncate_chars(&b.id, id_limit),
+                pal.bold(accent),
+            ));
+            let id_cell = Cell::from(Line::from(id_spans));
 
             let wt_color = if b.weight > 1.0 + 1e-6 {
                 pal.amber
@@ -984,20 +982,25 @@ fn render_backends_table(
             // Pressure alarms
             let alarm_cell = format_alarm_cell(b, wide, pal);
 
-            Row::new(vec![
+            let row = Row::new(vec![
                 id_cell, wt_cell, slots_cell, pf_cell, kv_cell, cache_cell, rate_cell, mix_cell,
                 alarm_cell,
-            ])
+            ]);
+            if is_selected && pal.color {
+                row.style(Style::default().bg(Color::Rgb(26, 36, 56)))
+            } else {
+                row
+            }
         })
         .collect();
 
     let widths: Vec<Constraint> = if wide {
         vec![
-            Constraint::Length(14),
+            Constraint::Length(15),
             Constraint::Length(4),
             Constraint::Length(11),
             Constraint::Length(8),
-            Constraint::Length(25),
+            Constraint::Length(24),
             Constraint::Length(6),
             Constraint::Length(6),
             Constraint::Length(13),
@@ -1024,16 +1027,63 @@ fn render_backends_table(
         mode_tag,
         app.sort_mode.label()
     );
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pal.fg(pal.blue))
+        .title(Span::styled(title, pal.bold(pal.blue)));
+
+    if let Some(notice) = app.notice.as_ref() {
+        let n_color = match notice.kind {
+            NoticeKind::Info => pal.cyan,
+            NoticeKind::Success => pal.emerald,
+            NoticeKind::Warning => pal.amber,
+            NoticeKind::Error => pal.rose,
+        };
+        let max_len = area.width.saturating_sub(6) as usize;
+        block = block.title_bottom(Line::from(Span::styled(
+            format!(" {} ", truncate_chars(&notice.text, max_len)),
+            pal.bold(n_color),
+        )));
+    } else if interactive && let Some(sel) = app.selected_backend() {
+        let sel_name = truncate_chars(&sel.id, 18);
+        let (verb, verb_color) = if sel.draining {
+            ("ON", pal.emerald)
+        } else {
+            ("OFF", pal.amber)
+        };
+        let bottom_line = if area.width < 88 {
+            Line::from(vec![
+                Span::styled(" [↑/↓] ", pal.dim_style()),
+                Span::styled("[d] ", pal.bold(verb_color)),
+                Span::styled(format!("{verb} {sel_name}"), pal.bold(pal.text)),
+                Span::styled(" · ", pal.dim_style()),
+                Span::styled("[D] ", pal.bold(pal.orange)),
+                Span::styled("clr ", pal.dim_style()),
+            ])
+        } else {
+            let d_upper = if sel.draining {
+                "clear prefix"
+            } else {
+                "drain+clear"
+            };
+            Line::from(vec![
+                Span::styled(" [↑/↓] ", pal.bold(pal.cyan)),
+                Span::styled("select · ", pal.dim_style()),
+                Span::styled("[d] ", pal.bold(verb_color)),
+                Span::styled(format!("turn {sel_name} {verb}"), pal.bold(verb_color)),
+                Span::styled(" · ", pal.dim_style()),
+                Span::styled("[D] ", pal.bold(pal.orange)),
+                Span::styled(format!("{d_upper} "), pal.dim_style()),
+            ])
+        };
+        block = block.title_bottom(bottom_line);
+    }
+
     let table = Table::new(rows, widths)
         .header(header)
         .column_spacing(1)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(pal.fg(pal.blue))
-                .title(Span::styled(title, pal.bold(pal.blue))),
-        );
+        .block(block);
     frame.render_widget(table, area);
 }
 
