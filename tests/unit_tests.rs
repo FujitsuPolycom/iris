@@ -7,11 +7,15 @@ use iris::metrics::{
     AtomicTelemetry, FlareMetrics, HealthState, aggregate_json_metrics,
     aggregate_prometheus_metrics, parse_flare_metrics,
 };
-use iris::prefix::{BLOCK_BYTES, PrefixIndex, extract_request_prefix};
-use iris::proxy::{ProxyConfig, constant_time_eq, validate_admin_bind};
+use iris::prefix::{
+    BLOCK_BYTES, PrefixIndex, extract_request_prefix, extract_request_prefix_from_value,
+};
+use iris::proxy::{
+    HEADER_REQUEST_ID, ProxyConfig, ProxyState, constant_time_eq, validate_admin_bind,
+};
 use iris::router::{
     BackendReloadSpec, BackendSpec, RouteReason, Router, RouterConfig, RouterReload, RoutingPolicy,
-    parse_backend_spec, parse_model_alias, rewrite_alias_request,
+    parse_backend_spec, parse_model_alias, prepare_alias_request, rewrite_alias_request,
 };
 
 fn two_specs() -> Vec<BackendSpec> {
@@ -2519,4 +2523,454 @@ fn config_validation_fallbacks_token_file_and_sub_millisecond_ttft() {
             .load(std::sync::atomic::Ordering::Acquire),
         3
     );
+}
+
+// ---------------------------------------------------------------------------
+// v0.5.0: Restart prefix-clear, KV/reuse feedback, single-pass prefix Value, X-Request-Id
+// ---------------------------------------------------------------------------
+
+#[test]
+fn extract_request_prefix_from_value_matches_bytes_bit_for_bit() {
+    let base64_img = format!("data:image/png;base64,{}", "Z".repeat(64 * 1024));
+    let payloads = [
+        serde_json::json!({
+            "model": "chat-model",
+            "reasoning": {"effort": "high"},
+            "tools": [{"type": "function", "function": {"name": "calc", "parameters": {"b": 2, "a": 1}}}],
+            "core_parameters": {"enable_thinking": true, "steering_scale": 0.75},
+            "messages": [
+                {"role": "system", "content": "System prompt ".repeat(40)},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Analyze this chart."},
+                    {"type": "image_url", "image_url": {"url": base64_img, "detail": "high"}}
+                ]}
+            ]
+        }),
+        serde_json::json!({
+            "model": "comp-model",
+            "prompt": "P".repeat(900)
+        }),
+        serde_json::json!({
+            "model": "resp-model",
+            "instructions": "Be exact.",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "R".repeat(700)}]}]
+        }),
+    ];
+
+    for val in &payloads {
+        let bytes = serde_json::to_vec(val).unwrap();
+        let from_bytes = extract_request_prefix(&bytes);
+        let from_val = extract_request_prefix_from_value(val);
+        assert_eq!(from_val, from_bytes);
+        assert!(from_val.has_prefix());
+    }
+
+    // Single-pass prepare_alias_request matches re-parsing prepared.body for single & multi-target aliases.
+    let aliases = vec![
+        parse_model_alias("single=Real-Model?enable_thinking=true").unwrap(),
+        parse_model_alias("multi=Model-A|Model-B?steering_scale=1.0").unwrap(),
+    ];
+    for alias_name in ["single", "multi"] {
+        let req = serde_json::to_vec(&serde_json::json!({
+            "model": alias_name,
+            "messages": [
+                {"role": "system", "content": "Shared system context ".repeat(30)},
+                {"role": "user", "content": "Hello"}
+            ]
+        }))
+        .unwrap();
+        let prepared = prepare_alias_request(&req, &aliases).expect("alias should match");
+        assert_eq!(
+            prepared.prefix_analysis,
+            extract_request_prefix(&prepared.body)
+        );
+    }
+
+    // Non-OpenAI field shapes (e.g. embeddings arrays / boolean reasoning) still preserve model.
+    let emb_req = serde_json::to_vec(&serde_json::json!({
+        "model": "single",
+        "reasoning": true,
+        "input": [[1, 2, 3]]
+    }))
+    .unwrap();
+    let emb_prep = prepare_alias_request(&emb_req, &aliases).expect("alias should match");
+    assert_eq!(
+        emb_prep.prefix_analysis.model.as_deref(),
+        Some("Real-Model")
+    );
+}
+
+#[test]
+fn backend_restart_detection_survives_outage_and_clears_warm_prefix() {
+    let router = Router::new(two_specs(), RouterConfig::default()).unwrap();
+    let req = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "prompt": "K".repeat(700)
+        }))
+        .unwrap(),
+    );
+
+    // Warm prefix onto both backends.
+    let l0 = router.acquire(Some(req.clone()), 0).unwrap();
+    l0.mark_first_byte();
+    l0.mark_completed();
+    drop(l0);
+    let l1 = router.acquire(Some(req.clone()), 1u64 << 0).unwrap();
+    l1.mark_first_byte();
+    l1.mark_completed();
+    drop(l1);
+    assert!(router.prefix_index().match_backends(&req, 2)[0].matched_blocks > 0);
+    assert!(router.prefix_index().match_backends(&req, 2)[1].matched_blocks > 0);
+
+    let t0 = Instant::now();
+    let prom_up = "\
+flare_active_requests 0
+flare_uptime_seconds 3600.0
+flare_cache_reused_tokens_total 50000
+flare_cache_lookups_total 200
+flare_cache_hits_total 180
+";
+    let m1 = parse_flare_metrics(prom_up);
+    assert!((m1.uptime_seconds - 3600.0).abs() < 1e-6);
+
+    let out1 = router.backends()[0]
+        .telemetry
+        .update_flare_metrics_with_outcome_at(&m1, 0, t0);
+    assert!(!out1.restarted);
+
+    // Simulate backend going down (mark_unhealthy_now) and restarting with uptime=2.0s.
+    router.backends()[0].telemetry.mark_unhealthy_now();
+    let mut m_restarted = m1.clone();
+    m_restarted.uptime_seconds = 2.0;
+    m_restarted.cache_reused_tokens_total = 0;
+    m_restarted.cache_lookups_total = 0;
+    m_restarted.cache_hits_total = 0;
+    let out2 = router.backends()[0]
+        .telemetry
+        .update_flare_metrics_with_outcome_at(&m_restarted, 0, t0 + Duration::from_secs(2));
+    assert!(out2.restarted);
+    assert_eq!(router.backends()[0].telemetry.snapshot().restarts_total, 1);
+
+    router.on_backend_restarted(0);
+    let matches = router.prefix_index().match_backends(&req, 2);
+    assert_eq!(
+        matches[0].matched_blocks, 0,
+        "restarted backend 0 prefix must be cleared"
+    );
+    assert!(
+        matches[1].matched_blocks > 0,
+        "healthy peer 1 prefix must remain warm"
+    );
+
+    let prom = router.render_prometheus_metrics();
+    assert!(prom.contains("iris_backend_restarts_total{backend=\"pair-a\"} 1\n"));
+    assert!(prom.contains("iris_backend_restarts_total{backend=\"pair-b\"} 0\n"));
+
+    // Counter-only restart (without uptime metric) is also detected (cache OR token counters).
+    let m_cnt1 = FlareMetrics {
+        scraped: true,
+        cache_reused_tokens_total: 40_000,
+        cache_lookups_total: 100,
+        cache_hits_total: 90,
+        generated_tokens_total: 5_000,
+        prefill_tokens_total: 20_000,
+        ..Default::default()
+    };
+    let mut m_cnt2 = m_cnt1.clone();
+    m_cnt2.generated_tokens_total = 10;
+    let b1_telem = &router.backends()[1].telemetry;
+    assert!(
+        !b1_telem
+            .update_flare_metrics_with_outcome_at(&m_cnt1, 0, t0)
+            .restarted
+    );
+    assert!(
+        b1_telem
+            .update_flare_metrics_with_outcome_at(&m_cnt2, 0, t0 + Duration::from_secs(1))
+            .restarted
+    );
+
+    // Out-of-order concurrent scrape (older scrape_seq finishing after newer scrape_seq)
+    // must be ignored as stale without triggering a false-positive restart.
+    let seq_old = b1_telem.begin_scrape();
+    let seq_new = b1_telem.begin_scrape();
+    let mut m_newer = m_cnt2.clone();
+    m_newer.generated_tokens_total = 200;
+    let out_new = b1_telem.update_flare_metrics_with_seq_at(
+        &m_newer,
+        0,
+        seq_new,
+        t0 + Duration::from_secs(2),
+    );
+    assert!(!out_new.stale && !out_new.restarted);
+    let out_stale =
+        b1_telem.update_flare_metrics_with_seq_at(&m_cnt2, 0, seq_old, t0 + Duration::from_secs(3));
+    assert!(out_stale.stale);
+    assert!(!out_stale.restarted);
+    assert_eq!(b1_telem.restarts_total(), 1);
+
+    // Fast restart (<5s uptime, including observed flare_uptime_seconds 0) is detected immediately.
+    let m_fast_up = parse_flare_metrics("flare_active_requests 0\nflare_uptime_seconds 3.0\n");
+    let m_fast_zero = parse_flare_metrics("flare_active_requests 0\nflare_uptime_seconds 0.0\n");
+    assert!(m_fast_zero.uptime_observed);
+    let fast_telem = iris::metrics::AtomicTelemetry::new();
+    assert!(
+        !fast_telem
+            .update_flare_metrics_with_outcome_at(&m_fast_up, 0, t0)
+            .restarted
+    );
+    assert!(
+        fast_telem
+            .update_flare_metrics_with_outcome_at(&m_fast_zero, 0, t0 + Duration::from_secs(1))
+            .restarted
+    );
+
+    // Outage recovery WITHOUT restart must not trigger false restart or eviction pressure.
+    let rec_telem = iris::metrics::AtomicTelemetry::new();
+    let m_pre_outage = FlareMetrics {
+        scraped: true,
+        uptime_seconds: 600.0,
+        kv_cache_usage_ratio: 0.40,
+        total_kv_tokens: 1_000_000,
+        cached_kv_tokens: 500_000,
+        generated_tokens_total: 10_000,
+        ..Default::default()
+    };
+    rec_telem.update_flare_metrics_with_outcome_at(&m_pre_outage, 0, t0);
+    rec_telem.mark_unhealthy_now();
+    let m_post_outage = FlareMetrics {
+        scraped: true,
+        uptime_seconds: 660.0,
+        kv_cache_usage_ratio: 0.92,
+        total_kv_tokens: 1_000_000,
+        cached_kv_tokens: 200_000,
+        generated_tokens_total: 10_600,
+        ..Default::default()
+    };
+    let rec_out = rec_telem.update_flare_metrics_with_outcome_at(
+        &m_post_outage,
+        0,
+        t0 + Duration::from_secs(60),
+    );
+    assert!(!rec_out.restarted);
+    let rec_snap = rec_telem.snapshot();
+    assert!(!rec_snap.kv_eviction_pressure);
+    assert_eq!(rec_snap.decode_tok_per_sec, 0.0);
+}
+
+#[test]
+fn adaptive_kv_eviction_pressure_tracks_reuse_rate_and_relaxes_stickiness() {
+    let router = Router::new(two_specs(), RouterConfig::default()).unwrap();
+    let req = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "prompt": "E".repeat(600)
+        }))
+        .unwrap(),
+    );
+
+    // Warm prefix on backend 0.
+    let l0 = router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(l0.backend_idx(), 0);
+    l0.mark_first_byte();
+    l0.mark_completed();
+    drop(l0);
+
+    let t0 = Instant::now();
+    // Baseline scrape: healthy KV usage, 500K cached tokens.
+    let m0 = FlareMetrics {
+        scraped: true,
+        free_request_slots: 16,
+        kv_cache_usage_ratio: 0.45,
+        total_kv_tokens: 1_000_000,
+        cached_kv_tokens: 500_000,
+        cache_reused_tokens_total: 10_000,
+        cache_lookups_total: 100,
+        cache_hits_total: 90,
+        ..Default::default()
+    };
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics_with_outcome_at(&m0, 0, t0);
+    router.backends()[1]
+        .telemetry
+        .update_flare_metrics_with_outcome_at(
+            &FlareMetrics {
+                scraped: true,
+                free_request_slots: 16,
+                kv_cache_usage_ratio: 0.05,
+                total_kv_tokens: 1_000_000,
+                cached_kv_tokens: 50_000,
+                ..Default::default()
+            },
+            0,
+            t0,
+        );
+
+    // Backend 0 enters KV eviction thrash: 95% KV usage + cached tokens shrinking + low recent hit rate.
+    let m_thrash = FlareMetrics {
+        scraped: true,
+        free_request_slots: 16,
+        kv_cache_usage_ratio: 0.95,
+        total_kv_tokens: 1_000_000,
+        cached_kv_tokens: 200_000,
+        cache_reused_tokens_total: 15_000,
+        cache_lookups_total: 110,
+        cache_hits_total: 91,
+        ..Default::default()
+    };
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics_with_outcome_at(&m_thrash, 0, t0 + Duration::from_secs(1));
+
+    let snap0 = router.backends()[0].telemetry.snapshot();
+    assert!(snap0.kv_eviction_pressure);
+    assert!((snap0.reused_tok_per_sec - 5000.0).abs() < 10.0);
+    assert!((snap0.recent_cache_hit_ratio.unwrap() - 0.10).abs() < 1e-6);
+
+    // Scaled-down prefix credit + high KV cliff lets idle backend 1 absorb the request.
+    let next = router.acquire(Some(req), 0).unwrap();
+    assert_eq!(next.backend_idx(), 1);
+    next.mark_completed();
+    drop(next);
+
+    let status = router.status_json();
+    assert_eq!(status["backends"][0]["kv_eviction_pressure"], true);
+    assert!(status["total_reused_tok_per_sec"].as_f64().unwrap() >= 4900.0);
+
+    // Exhausted cache (cached=0, free<4096) at >90% KV holds pressure across consecutive ticks
+    // without flapping, and clears immediately when KV drops below 85%.
+    let mut m_empty = m_thrash.clone();
+    m_empty.cached_kv_tokens = 0;
+    m_empty.free_kv_tokens = 1_024;
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics_with_outcome_at(&m_empty, 0, t0 + Duration::from_secs(2));
+    assert!(
+        router.backends()[0]
+            .telemetry
+            .snapshot()
+            .kv_eviction_pressure
+    );
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics_with_outcome_at(&m_empty, 0, t0 + Duration::from_secs(3));
+    assert!(
+        router.backends()[0]
+            .telemetry
+            .snapshot()
+            .kv_eviction_pressure
+    );
+
+    let mut m_cool = m_empty.clone();
+    m_cool.kv_cache_usage_ratio = 0.70;
+    m_cool.free_kv_tokens = 300_000;
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics_with_outcome_at(&m_cool, 0, t0 + Duration::from_secs(4));
+    assert!(
+        !router.backends()[0]
+            .telemetry
+            .snapshot()
+            .kv_eviction_pressure
+    );
+
+    // Stale recent_cache_hit_ratio expires after 30s of zero lookups.
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics_with_outcome_at(&m_cool, 0, t0 + Duration::from_secs(40));
+    assert_eq!(
+        router.backends()[0]
+            .telemetry
+            .snapshot()
+            .recent_cache_hit_ratio,
+        None
+    );
+
+    // Healthy 92% KV with 95% cache hit rate & normal page promotion does NOT false-positive,
+    // and a single cold prompt (delta_lookups=1) does not snap recent_cache_hit_ratio to 0%.
+    let healthy_telem = iris::metrics::AtomicTelemetry::new();
+    let m_h0 = FlareMetrics {
+        scraped: true,
+        kv_cache_usage_ratio: 0.91,
+        total_kv_tokens: 1_000_000,
+        cached_kv_tokens: 500_000,
+        free_kv_tokens: 90_000,
+        cache_lookups_total: 100,
+        cache_hits_total: 95,
+        ..Default::default()
+    };
+    healthy_telem.update_flare_metrics_with_outcome_at(&m_h0, 0, t0);
+    let m_h1 = FlareMetrics {
+        kv_cache_usage_ratio: 0.92,
+        cached_kv_tokens: 460_000, // 8% drop from cache hits promoting cached -> active pages
+        cache_lookups_total: 120,
+        cache_hits_total: 114, // 95% hit rate
+        ..m_h0.clone()
+    };
+    healthy_telem.update_flare_metrics_with_outcome_at(&m_h1, 0, t0 + Duration::from_secs(1));
+    assert!(!healthy_telem.snapshot().kv_eviction_pressure);
+    let m_h2 = FlareMetrics {
+        cache_lookups_total: 121, // single cold miss buffered (< 3 lookups)
+        cache_hits_total: 114,
+        ..m_h1.clone()
+    };
+    healthy_telem.update_flare_metrics_with_outcome_at(&m_h2, 0, t0 + Duration::from_secs(2));
+    assert!(healthy_telem.snapshot().recent_cache_hit_ratio.unwrap() >= 0.90);
+    assert!(!healthy_telem.snapshot().kv_eviction_pressure);
+}
+
+#[test]
+fn request_id_resolution_preserves_valid_and_replaces_invalid() {
+    let router = Router::new(two_specs(), RouterConfig::default()).unwrap();
+    let state = ProxyState::new(router, ProxyConfig::default());
+
+    let empty = http::HeaderMap::new();
+    let gen1 = state.resolve_request_id(&empty);
+    let gen2 = state.resolve_request_id(&empty);
+    assert!(gen1.starts_with("iris-"));
+    assert_ne!(gen1, gen2);
+
+    let mut valid = http::HeaderMap::new();
+    valid.insert(HEADER_REQUEST_ID, "trace-req_01.abc".parse().unwrap());
+    assert_eq!(state.resolve_request_id(&valid), "trace-req_01.abc");
+
+    let mut bad_space = http::HeaderMap::new();
+    bad_space.insert(HEADER_REQUEST_ID, "bad id with spaces".parse().unwrap());
+    assert!(state.resolve_request_id(&bad_space).starts_with("iris-"));
+
+    let mut too_long = http::HeaderMap::new();
+    too_long.insert(HEADER_REQUEST_ID, "a".repeat(200).parse().unwrap());
+    assert!(state.resolve_request_id(&too_long).starts_with("iris-"));
+
+    // Ambiguous duplicate x-request-id headers must be replaced with a fresh iris-* ID.
+    let mut dup = http::HeaderMap::new();
+    dup.append(HEADER_REQUEST_ID, "trace-a".parse().unwrap());
+    dup.append(HEADER_REQUEST_ID, "trace-b".parse().unwrap());
+    assert!(state.resolve_request_id(&dup).starts_with("iris-"));
+
+    // Router::new normalizes trailing slashes and rejects malformed backend URLs directly.
+    let normalized = Router::new(
+        vec![BackendSpec {
+            id: "b0".to_owned(),
+            url: "http://192.0.2.1:8000/".to_owned(),
+            weight: 1.0,
+            draining: false,
+        }],
+        RouterConfig::default(),
+    )
+    .expect("trailing slash should normalize");
+    assert_eq!(normalized.backends()[0].url, "http://192.0.2.1:8000");
+
+    let bad_url = Router::new(
+        vec![BackendSpec {
+            id: "b0".to_owned(),
+            url: "192.0.2.1:8000".to_owned(),
+            weight: 1.0,
+            draining: false,
+        }],
+        RouterConfig::default(),
+    );
+    assert!(bad_url.is_err());
 }

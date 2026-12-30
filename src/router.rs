@@ -9,7 +9,10 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::{AtomicTelemetry, HealthState, TelemetrySnapshot};
-use crate::prefix::{MAX_BACKENDS, PrefixAnalysis, PrefixIndex, PrefixMatch};
+use crate::prefix::{
+    MAX_BACKENDS, PrefixAnalysis, PrefixIndex, PrefixMatch, extract_request_model,
+    extract_request_prefix, extract_request_prefix_from_value,
+};
 
 /// Routing policy selected via `--policy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -373,8 +376,123 @@ pub struct PreparedAliasRequest<'a> {
     /// or wildcard aliases, `"model"` stays `alias.alias` for canonical prefix hashing
     /// until the target backend is selected.
     pub body: Bytes,
+    /// Canonical prefix analysis extracted directly from the already-parsed JSON payload
+    /// (avoids a second full JSON parse on aliased inference requests).
+    pub prefix_analysis: PrefixAnalysis,
     /// Retained JSON payload for per-backend `"model"` rewriting when `alias.is_multi_target()`.
     pub deferred_json: Option<serde_json::Value>,
+}
+
+/// Single-pass proxy preparation result avoiding double JSON parsing on both aliased
+/// and non-aliased requests and avoiding eager serialization / `Value::clone()` on
+/// multi-target aliases.
+pub(crate) enum ProxyBodyPrep<'a> {
+    /// No alias matched (or no aliases configured): forward original bytes untouched.
+    Passthrough { analysis: Option<PrefixAnalysis> },
+    /// Single-target alias matched and serialized once.
+    SingleTarget {
+        body: Bytes,
+        analysis: Option<PrefixAnalysis>,
+    },
+    /// Multi-target/wildcard alias matched: mutate `deferred_json` in place per attempt.
+    MultiTarget {
+        alias: &'a ModelAlias,
+        deferred_json: serde_json::Value,
+        analysis: Option<PrefixAnalysis>,
+    },
+}
+
+/// Single-pass JSON preparation for `handle_routed_proxy`.
+pub(crate) fn prepare_proxy_request<'a>(
+    body: &[u8],
+    aliases: &'a [ModelAlias],
+    extract_prefix: bool,
+) -> ProxyBodyPrep<'a> {
+    if body.is_empty() {
+        return ProxyBodyPrep::Passthrough { analysis: None };
+    }
+    if aliases.is_empty() {
+        let analysis = if extract_prefix {
+            Some(extract_request_prefix(body))
+        } else {
+            extract_request_model(body).map(|model| PrefixAnalysis {
+                model: Some(model),
+                ..Default::default()
+            })
+        };
+        return ProxyBodyPrep::Passthrough { analysis };
+    }
+
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return ProxyBodyPrep::Passthrough { analysis: None };
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return ProxyBodyPrep::Passthrough { analysis: None };
+    };
+    let matched_alias = obj
+        .get("model")
+        .and_then(|v| v.as_str())
+        .and_then(|req_model| aliases.iter().find(|a| a.alias == req_model));
+
+    let Some(alias) = matched_alias else {
+        let analysis = if extract_prefix {
+            Some(extract_request_prefix_from_value(&val))
+        } else {
+            obj.get("model")
+                .and_then(|v| v.as_str())
+                .map(|m| PrefixAnalysis {
+                    model: Some(m.to_owned()),
+                    ..Default::default()
+                })
+        };
+        return ProxyBodyPrep::Passthrough { analysis };
+    };
+
+    merge_alias_core_parameters(obj, &alias.core_parameters);
+
+    if alias.is_multi_target() {
+        let analysis = if extract_prefix {
+            let mut a = extract_request_prefix_from_value(&val);
+            if a.model.is_none() {
+                a.model = Some(alias.alias.clone());
+            }
+            Some(a)
+        } else {
+            Some(PrefixAnalysis {
+                model: Some(alias.alias.clone()),
+                ..Default::default()
+            })
+        };
+        ProxyBodyPrep::MultiTarget {
+            alias,
+            deferred_json: val,
+            analysis,
+        }
+    } else {
+        obj.insert(
+            "model".to_owned(),
+            serde_json::Value::String(alias.target_model.clone()),
+        );
+        let analysis = if extract_prefix {
+            let mut a = extract_request_prefix_from_value(&val);
+            if a.model.is_none() {
+                a.model = Some(alias.target_model.clone());
+            }
+            Some(a)
+        } else {
+            Some(PrefixAnalysis {
+                model: Some(alias.target_model.clone()),
+                ..Default::default()
+            })
+        };
+        match serde_json::to_vec(&val) {
+            Ok(serialized) => ProxyBodyPrep::SingleTarget {
+                body: Bytes::from(serialized),
+                analysis,
+            },
+            Err(_) => ProxyBodyPrep::Passthrough { analysis },
+        }
+    }
 }
 
 /// Inspect a JSON inference request body against configured [`ModelAlias`] entries.
@@ -398,10 +516,15 @@ pub fn prepare_alias_request<'a>(
     merge_alias_core_parameters(obj, &alias.core_parameters);
 
     if alias.is_multi_target() {
+        let mut prefix_analysis = extract_request_prefix_from_value(&val);
+        if prefix_analysis.model.is_none() {
+            prefix_analysis.model = Some(alias.alias.clone());
+        }
         let serialized = serde_json::to_vec(&val).ok().map(Bytes::from)?;
         Some(PreparedAliasRequest {
             alias,
             body: serialized,
+            prefix_analysis,
             deferred_json: Some(val),
         })
     } else {
@@ -409,10 +532,15 @@ pub fn prepare_alias_request<'a>(
             "model".to_owned(),
             serde_json::Value::String(alias.target_model.clone()),
         );
+        let mut prefix_analysis = extract_request_prefix_from_value(&val);
+        if prefix_analysis.model.is_none() {
+            prefix_analysis.model = Some(alias.target_model.clone());
+        }
         let serialized = serde_json::to_vec(&val).ok().map(Bytes::from)?;
         Some(PreparedAliasRequest {
             alias,
             body: serialized,
+            prefix_analysis,
             deferred_json: None,
         })
     }
@@ -421,12 +549,21 @@ pub fn prepare_alias_request<'a>(
 /// Rewrite `"model"` in a retained JSON payload for a selected backend and serialize it.
 pub fn rewrite_json_model(base: &serde_json::Value, target_model: &str) -> Option<Bytes> {
     let mut cloned = base.clone();
-    let obj = cloned.as_object_mut()?;
+    rewrite_json_model_in_place(&mut cloned, target_model)
+}
+
+/// Mutate `"model"` in place on an owned JSON payload and serialize it without cloning
+/// the full request tree (including large prompt/tool/image payloads).
+pub fn rewrite_json_model_in_place(
+    base: &mut serde_json::Value,
+    target_model: &str,
+) -> Option<Bytes> {
+    let obj = base.as_object_mut()?;
     obj.insert(
         "model".to_owned(),
         serde_json::Value::String(target_model.to_owned()),
     );
-    serde_json::to_vec(&cloned).ok().map(Bytes::from)
+    serde_json::to_vec(base).ok().map(Bytes::from)
 }
 
 /// Rewrite a JSON inference request body when `"model"` matches a configured [`ModelAlias`].
@@ -505,6 +642,7 @@ pub struct BackendNode {
     pub failovers_total: AtomicU64,
     pub aborts_total: AtomicU64,
     pub errors_total: AtomicU64,
+    pub prefix_clears_total: AtomicU64,
 }
 
 impl BackendNode {
@@ -526,6 +664,7 @@ impl BackendNode {
             failovers_total: AtomicU64::new(0),
             aborts_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
+            prefix_clears_total: AtomicU64::new(0),
         }
     }
 
@@ -808,8 +947,9 @@ impl Router {
         }
         let mut seen = HashSet::with_capacity(specs.len());
         let mut backends = Vec::with_capacity(specs.len());
-        for (idx, spec) in specs.into_iter().enumerate() {
+        for (idx, mut spec) in specs.into_iter().enumerate() {
             validate_backend_id(&spec.id)?;
+            spec.url = validate_backend_url(&spec.url)?;
             if !spec.weight.is_finite() || spec.weight <= 0.0 {
                 return Err(format!(
                     "invalid weight {} for backend '{}': weight must be finite and > 0",
@@ -880,6 +1020,19 @@ impl Router {
         self.ttft.observe(elapsed);
     }
 
+    /// Clear stale warm-prefix entries when a backend process restart is detected
+    /// (`flare_uptime_seconds` drop or monotonic cache-counter reset).
+    pub fn on_backend_restarted(&self, backend_idx: usize) {
+        if let Some(backend) = self.backends.get(backend_idx) {
+            self.prefix_index.clear_backend(backend_idx);
+            backend.prefix_clears_total.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "iris detected restart on backend '{}'; cleared stale warm-prefix entries",
+                backend.id
+            );
+        }
+    }
+
     /// Set or clear draining state for backend `id`, optionally clearing its warm prefix bits.
     pub fn set_backend_draining(
         &self,
@@ -893,6 +1046,7 @@ impl Router {
         backend.set_draining(draining);
         if clear_prefix {
             self.prefix_index.clear_backend(backend.index);
+            backend.prefix_clears_total.fetch_add(1, Ordering::Relaxed);
         }
         Ok(BackendDrainStatus {
             id: backend.id.clone(),
@@ -1215,6 +1369,13 @@ impl Router {
                             let raw_credit = 30.0
                                 + matched_ratio * 50.0
                                 + (c.pmatch.matched_blocks.min(256) as f64) * 0.25;
+                            // Scale down stickiness when a backend is actively thrashing KV
+                            // (>90% KV usage with shrinking cached tokens or collapsing hit rate).
+                            let kv_adjusted = if c.snap.kv_eviction_pressure {
+                                raw_credit * 0.35
+                            } else {
+                                raw_credit
+                            };
                             // With --shared-selene, scale down prefix stickiness when the
                             // sticky backend is busy or prefilling so idle peers can absorb
                             // traffic using ~99.7% Selene cross-pair KV restore.
@@ -1222,9 +1383,9 @@ impl Router {
                                 && (c.projected_norm_load > min_projected_norm_load + 1e-9
                                     || c.is_prefill_busy)
                             {
-                                raw_credit * 0.10
+                                kv_adjusted * 0.10
                             } else {
-                                raw_credit
+                                kv_adjusted
                             }
                         }
                     } else {
@@ -1358,6 +1519,7 @@ impl Router {
         let mut draining_backends = 0usize;
         let mut total_decode_tok_per_sec = 0.0f64;
         let mut total_prefill_tok_per_sec = 0.0f64;
+        let mut total_reused_tok_per_sec = 0.0f64;
 
         let mut backends_json = Vec::with_capacity(self.backends.len());
         for b in &self.backends {
@@ -1371,6 +1533,7 @@ impl Router {
             let draining = b.is_draining();
             let decode_tps = round_tenths(snap.decode_tok_per_sec);
             let prefill_tps = round_tenths(snap.prefill_tok_per_sec);
+            let reused_tps = round_tenths(snap.reused_tok_per_sec);
 
             if draining {
                 draining_backends += 1;
@@ -1385,6 +1548,7 @@ impl Router {
             total_soft_pd_steers += soft_pd;
             total_decode_tok_per_sec += decode_tps;
             total_prefill_tok_per_sec += prefill_tps;
+            total_reused_tok_per_sec += reused_tps;
 
             backends_json.push(serde_json::json!({
                 "id": b.id,
@@ -1396,6 +1560,11 @@ impl Router {
                 "inflight_prefill_tokens": prefill,
                 "decode_tok_per_sec": decode_tps,
                 "prefill_tok_per_sec": prefill_tps,
+                "reused_tok_per_sec": reused_tps,
+                "recent_cache_hit_ratio": snap.recent_cache_hit_ratio,
+                "kv_eviction_pressure": snap.kv_eviction_pressure,
+                "restarts_total": snap.restarts_total,
+                "prefix_clears_total": b.prefix_clears_total.load(Ordering::Relaxed),
                 "routed_total": routed,
                 "prefix_hits_total": prefix_hits,
                 "soft_pd_steers_total": soft_pd,
@@ -1433,6 +1602,7 @@ impl Router {
             "total_inflight_prefill_tokens": total_inflight_prefill_tokens,
             "total_decode_tok_per_sec": round_tenths(total_decode_tok_per_sec),
             "total_prefill_tok_per_sec": round_tenths(total_prefill_tok_per_sec),
+            "total_reused_tok_per_sec": round_tenths(total_reused_tok_per_sec),
             "total_routed": total_routed,
             "total_prefix_hits": total_prefix_hits,
             "prefix_hit_rate": prefix_hit_rate,
@@ -1535,6 +1705,16 @@ impl Router {
             let id = escape_prom_label(&b.id);
             let val = usize::from(b.is_draining());
             let _ = writeln!(out, "iris_backend_draining{{backend=\"{id}\"}} {val}");
+        }
+
+        out.push_str(
+            "# HELP iris_backend_restarts_total Total detected upstream backend restarts.\n",
+        );
+        out.push_str("# TYPE iris_backend_restarts_total counter\n");
+        for b in &self.backends {
+            let id = escape_prom_label(&b.id);
+            let val = b.telemetry.restarts_total();
+            let _ = writeln!(out, "iris_backend_restarts_total{{backend=\"{id}\"}} {val}");
         }
 
         out.push_str(

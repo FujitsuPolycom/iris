@@ -12,7 +12,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
-use crate::router::BackendNode;
+use crate::router::{BackendNode, Router};
 
 pub type HttpClient = Client<HttpConnector, Full<Bytes>>;
 
@@ -59,6 +59,9 @@ pub struct FlareMetrics {
     pub generated_tokens_total: u64,
     pub prefill_tokens_total: u64,
     pub generated_tokens_last_minute: u64,
+    pub uptime_seconds: f64,
+    #[serde(skip)]
+    pub uptime_observed: bool,
     pub first_response_median_seconds: f64,
     pub first_response_samples: u64,
     pub cache_hits_total: u64,
@@ -152,6 +155,11 @@ pub fn parse_flare_metrics(body: &str) -> FlareMetrics {
             "flare_generated_tokens_last_minute" => {
                 m.scraped = true;
                 m.generated_tokens_last_minute = float_to_u64(val);
+            }
+            "flare_uptime_seconds" => {
+                m.scraped = true;
+                m.uptime_observed = true;
+                m.uptime_seconds = if val > 0.0 { val } else { 0.0 };
             }
             "flare_first_response_median_seconds" => {
                 m.scraped = true;
@@ -857,6 +865,15 @@ pub struct ModelsCache {
     pub model_ids: Vec<String>,
 }
 
+/// Outcome of applying a scraped [`FlareMetrics`] snapshot to [`AtomicTelemetry`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScrapeOutcome {
+    pub health_transitioned: bool,
+    pub restarted: bool,
+    /// True when an older concurrent scrape finished after a newer scrape had already applied.
+    pub stale: bool,
+}
+
 /// Lock-free atomic snapshot of per-backend telemetry read on every scheduling decision.
 #[derive(Debug, Clone, Serialize)]
 pub struct TelemetrySnapshot {
@@ -871,74 +888,303 @@ pub struct TelemetrySnapshot {
     pub external_active_requests: u64,
     pub decode_tok_per_sec: f64,
     pub prefill_tok_per_sec: f64,
+    pub reused_tok_per_sec: f64,
+    pub recent_cache_hit_ratio: Option<f64>,
+    pub kv_eviction_pressure: bool,
+    pub restarts_total: u64,
     pub flare: FlareMetrics,
 }
 
-/// Monotonic EWMA token-rate tracker updated exclusively on background scrape ticks.
+struct RateUpdate {
+    updated_rates: bool,
+    decode_tps: f64,
+    prefill_tps: f64,
+    reused_tps: f64,
+    recent_cache_hit_ratio: Option<f64>,
+    kv_eviction_pressure: bool,
+    restarted: bool,
+}
+
+/// Monotonic EWMA token-rate, cache-reuse, eviction-pressure, and restart tracker
+/// updated exclusively on background scrape ticks.
 #[derive(Default)]
 struct TokenRateState {
+    has_baseline: bool,
+    rate_baseline_valid: bool,
+    last_applied_scrape_seq: u64,
     last_at: Option<Instant>,
+    last_cache_lookup_at: Option<Instant>,
     last_generated_total: u64,
     last_prefill_total: u64,
+    last_reused_total: u64,
+    last_cache_hits_total: u64,
+    last_cache_lookups_total: u64,
+    last_cached_kv_tokens: u64,
+    last_uptime_seconds: Option<f64>,
     ewma_decode_tps: f64,
     ewma_prefill_tps: f64,
+    ewma_reused_tps: f64,
+    pending_cache_lookups: u64,
+    pending_cache_hits: u64,
+    recent_cache_hit_ratio: Option<f64>,
+    kv_eviction_pressure: bool,
+    eviction_hold_ticks: u8,
 }
 
 impl TokenRateState {
-    fn update(
-        &mut self,
-        generated_total: u64,
-        prefill_total: u64,
-        now: Instant,
-    ) -> Option<(f64, f64)> {
+    fn update(&mut self, m: &FlareMetrics, now: Instant) -> RateUpdate {
         const MIN_DT_SECS: f64 = 0.05;
         const EWMA_TAU_SECS: f64 = 1.0;
+        const RECENT_HIT_MIN_LOOKUPS: u64 = 3;
+        const RECENT_HIT_STALE_SECS: f64 = 30.0;
+        const MIN_EVICTION_DROP_TOKENS: u64 = 4_096;
+        const EVICTION_HOLD_TICKS: u8 = 3;
+
+        let cur_uptime = if m.uptime_observed || m.uptime_seconds > 0.0 {
+            Some(clean_f64(m.uptime_seconds))
+        } else {
+            None
+        };
+        let uptime_dropped = match (self.last_uptime_seconds, cur_uptime) {
+            (Some(prev), Some(cur)) => prev > 1.0 && cur + 0.5 < prev,
+            _ => false,
+        };
+        let counter_dropped = m.cache_reused_tokens_total < self.last_reused_total
+            || m.cache_lookups_total < self.last_cache_lookups_total
+            || m.cache_hits_total < self.last_cache_hits_total
+            || m.generated_tokens_total < self.last_generated_total
+            || m.prefill_tokens_total < self.last_prefill_total;
+        let restarted = self.has_baseline && (uptime_dropped || counter_dropped);
+
+        if restarted {
+            self.has_baseline = true;
+            self.rate_baseline_valid = true;
+            self.last_at = Some(now);
+            self.last_cache_lookup_at = None;
+            self.last_generated_total = m.generated_tokens_total;
+            self.last_prefill_total = m.prefill_tokens_total;
+            self.last_reused_total = m.cache_reused_tokens_total;
+            self.last_cache_hits_total = m.cache_hits_total;
+            self.last_cache_lookups_total = m.cache_lookups_total;
+            self.last_cached_kv_tokens = m.cached_kv_tokens;
+            self.last_uptime_seconds = cur_uptime;
+            self.ewma_decode_tps = 0.0;
+            self.ewma_prefill_tps = 0.0;
+            self.ewma_reused_tps = 0.0;
+            self.pending_cache_lookups = 0;
+            self.pending_cache_hits = 0;
+            self.recent_cache_hit_ratio = None;
+            self.kv_eviction_pressure = false;
+            self.eviction_hold_ticks = 0;
+            return RateUpdate {
+                updated_rates: true,
+                decode_tps: 0.0,
+                prefill_tps: 0.0,
+                reused_tps: 0.0,
+                recent_cache_hit_ratio: None,
+                kv_eviction_pressure: false,
+                restarted: true,
+            };
+        }
+
+        if !self.has_baseline || !self.rate_baseline_valid {
+            let recovering_from_outage = self.has_baseline;
+            self.has_baseline = true;
+            self.rate_baseline_valid = true;
+            self.last_at = Some(now);
+            self.last_cache_lookup_at = None;
+            self.last_generated_total = m.generated_tokens_total;
+            self.last_prefill_total = m.prefill_tokens_total;
+            self.last_reused_total = m.cache_reused_tokens_total;
+            self.last_cache_hits_total = m.cache_hits_total;
+            self.last_cache_lookups_total = m.cache_lookups_total;
+            self.last_cached_kv_tokens = m.cached_kv_tokens;
+            if let Some(up) = cur_uptime {
+                self.last_uptime_seconds = Some(up);
+            }
+            self.ewma_decode_tps = 0.0;
+            self.ewma_prefill_tps = 0.0;
+            self.ewma_reused_tps = 0.0;
+            self.pending_cache_lookups = 0;
+            self.pending_cache_hits = 0;
+            self.recent_cache_hit_ratio = None;
+            self.kv_eviction_pressure = false;
+            self.eviction_hold_ticks = 0;
+            return RateUpdate {
+                updated_rates: recovering_from_outage,
+                decode_tps: 0.0,
+                prefill_tps: 0.0,
+                reused_tps: 0.0,
+                recent_cache_hit_ratio: None,
+                kv_eviction_pressure: false,
+                restarted: false,
+            };
+        }
 
         let Some(prev_at) = self.last_at else {
             self.last_at = Some(now);
-            self.last_generated_total = generated_total;
-            self.last_prefill_total = prefill_total;
-            return None;
+            return RateUpdate {
+                updated_rates: false,
+                decode_tps: self.ewma_decode_tps,
+                prefill_tps: self.ewma_prefill_tps,
+                reused_tps: self.ewma_reused_tps,
+                recent_cache_hit_ratio: self.recent_cache_hit_ratio,
+                kv_eviction_pressure: self.kv_eviction_pressure,
+                restarted: false,
+            };
         };
+
         let dt = now.saturating_duration_since(prev_at).as_secs_f64();
         if !dt.is_finite() || dt < MIN_DT_SECS {
-            return None;
+            if let Some(up) = cur_uptime
+                && self.last_uptime_seconds.is_none_or(|prev| up > prev)
+            {
+                self.last_uptime_seconds = Some(up);
+            }
+            return RateUpdate {
+                updated_rates: false,
+                decode_tps: self.ewma_decode_tps,
+                prefill_tps: self.ewma_prefill_tps,
+                reused_tps: self.ewma_reused_tps,
+                recent_cache_hit_ratio: self.recent_cache_hit_ratio,
+                kv_eviction_pressure: self.kv_eviction_pressure,
+                restarted: false,
+            };
         }
+
         let alpha = 1.0 - (-dt / EWMA_TAU_SECS).exp();
-        let next_decode = match generated_total.checked_sub(self.last_generated_total) {
-            Some(delta) => {
-                let inst = delta as f64 / dt;
-                let blended = if self.ewma_decode_tps == 0.0 && inst > 0.0 {
-                    inst
-                } else {
-                    self.ewma_decode_tps + alpha * (inst - self.ewma_decode_tps)
-                };
-                if blended < 0.1 { 0.0 } else { blended }
+        let next_decode = blend_rate(
+            self.ewma_decode_tps,
+            m.generated_tokens_total,
+            self.last_generated_total,
+            dt,
+            alpha,
+        );
+        let next_prefill = blend_rate(
+            self.ewma_prefill_tps,
+            m.prefill_tokens_total,
+            self.last_prefill_total,
+            dt,
+            alpha,
+        );
+        let next_reused = blend_rate(
+            self.ewma_reused_tps,
+            m.cache_reused_tokens_total,
+            self.last_reused_total,
+            dt,
+            alpha,
+        );
+
+        let delta_lookups = m
+            .cache_lookups_total
+            .saturating_sub(self.last_cache_lookups_total);
+        if delta_lookups > 0 {
+            let delta_hits = m
+                .cache_hits_total
+                .saturating_sub(self.last_cache_hits_total)
+                .min(delta_lookups);
+            self.pending_cache_lookups = self.pending_cache_lookups.saturating_add(delta_lookups);
+            self.pending_cache_hits = self.pending_cache_hits.saturating_add(delta_hits);
+            self.last_cache_lookup_at = Some(now);
+            if self.pending_cache_lookups >= RECENT_HIT_MIN_LOOKUPS {
+                let inst_hit = (self.pending_cache_hits as f64 / self.pending_cache_lookups as f64)
+                    .clamp(0.0, 1.0);
+                self.recent_cache_hit_ratio = Some(match self.recent_cache_hit_ratio {
+                    None => inst_hit,
+                    Some(prev) => prev + 0.5 * (inst_hit - prev),
+                });
+                self.pending_cache_lookups = 0;
+                self.pending_cache_hits = 0;
             }
-            None => 0.0,
-        };
-        let next_prefill = match prefill_total.checked_sub(self.last_prefill_total) {
-            Some(delta) => {
-                let inst = delta as f64 / dt;
-                let blended = if self.ewma_prefill_tps == 0.0 && inst > 0.0 {
-                    inst
-                } else {
-                    self.ewma_prefill_tps + alpha * (inst - self.ewma_prefill_tps)
-                };
-                if blended < 0.1 { 0.0 } else { blended }
-            }
-            None => 0.0,
-        };
+        } else if let Some(last_lookup) = self.last_cache_lookup_at
+            && now.saturating_duration_since(last_lookup).as_secs_f64() >= RECENT_HIT_STALE_SECS
+        {
+            self.recent_cache_hit_ratio = None;
+            self.pending_cache_lookups = 0;
+            self.pending_cache_hits = 0;
+            self.last_cache_lookup_at = None;
+        }
+
+        let drop_tokens = self
+            .last_cached_kv_tokens
+            .saturating_sub(m.cached_kv_tokens);
+        let min_drop = (self.last_cached_kv_tokens / 20).max(MIN_EVICTION_DROP_TOKENS);
+        let significant_cache_eviction =
+            drop_tokens >= min_drop && !self.recent_cache_hit_ratio.is_some_and(|r| r >= 0.70);
+        let cache_exhausted =
+            m.cached_kv_tokens == 0 && m.free_kv_tokens < MIN_EVICTION_DROP_TOKENS;
+        let hit_collapsing = self.recent_cache_hit_ratio.is_some_and(|r| r < 0.25);
+        let eviction_triggered = m.kv_cache_usage_ratio > 0.90
+            && m.total_kv_tokens > 0
+            && (significant_cache_eviction || hit_collapsing || cache_exhausted);
+
+        if eviction_triggered {
+            self.kv_eviction_pressure = true;
+            self.eviction_hold_ticks = EVICTION_HOLD_TICKS;
+        } else if m.kv_cache_usage_ratio < 0.85 || m.total_kv_tokens == 0 {
+            self.kv_eviction_pressure = false;
+            self.eviction_hold_ticks = 0;
+        } else if self.eviction_hold_ticks > 0 {
+            self.eviction_hold_ticks -= 1;
+            self.kv_eviction_pressure = self.eviction_hold_ticks > 0;
+        } else {
+            self.kv_eviction_pressure = false;
+        }
+
         self.last_at = Some(now);
-        self.last_generated_total = generated_total;
-        self.last_prefill_total = prefill_total;
+        self.last_generated_total = m.generated_tokens_total;
+        self.last_prefill_total = m.prefill_tokens_total;
+        self.last_reused_total = m.cache_reused_tokens_total;
+        self.last_cache_hits_total = m.cache_hits_total;
+        self.last_cache_lookups_total = m.cache_lookups_total;
+        self.last_cached_kv_tokens = m.cached_kv_tokens;
+        if let Some(up) = cur_uptime {
+            self.last_uptime_seconds = Some(up);
+        }
         self.ewma_decode_tps = next_decode;
         self.ewma_prefill_tps = next_prefill;
-        Some((next_decode, next_prefill))
+        self.ewma_reused_tps = next_reused;
+
+        RateUpdate {
+            updated_rates: true,
+            decode_tps: next_decode,
+            prefill_tps: next_prefill,
+            reused_tps: next_reused,
+            recent_cache_hit_ratio: self.recent_cache_hit_ratio,
+            kv_eviction_pressure: self.kv_eviction_pressure,
+            restarted: false,
+        }
     }
 
-    fn reset(&mut self) {
-        *self = Self::default();
+    /// Clear live rates on outage while keeping restart baselines (`last_uptime_seconds`,
+    /// monotonic token/cache counters) so a restarted backend is still detected immediately
+    /// when it comes back online, while a non-restart recovery re-anchors cleanly.
+    fn reset_live_rates(&mut self) {
+        self.rate_baseline_valid = false;
+        self.last_cache_lookup_at = None;
+        self.ewma_decode_tps = 0.0;
+        self.ewma_prefill_tps = 0.0;
+        self.ewma_reused_tps = 0.0;
+        self.pending_cache_lookups = 0;
+        self.pending_cache_hits = 0;
+        self.recent_cache_hit_ratio = None;
+        self.kv_eviction_pressure = false;
+        self.eviction_hold_ticks = 0;
+    }
+}
+
+fn blend_rate(prev_ewma: f64, current: u64, previous: u64, dt: f64, alpha: f64) -> f64 {
+    match current.checked_sub(previous) {
+        Some(delta) => {
+            let inst = delta as f64 / dt;
+            let blended = if prev_ewma == 0.0 && inst > 0.0 {
+                inst
+            } else {
+                prev_ewma + alpha * (inst - prev_ewma)
+            };
+            if blended < 0.1 { 0.0 } else { blended }
+        }
+        None => 0.0,
     }
 }
 
@@ -947,6 +1193,7 @@ pub struct AtomicTelemetry {
     health: AtomicU8,
     consecutive_failures: AtomicU32,
     last_scrape_unix_ms: AtomicU64,
+    scrape_seq: AtomicU64,
     max_concurrency: AtomicUsize,
     dispatched_total: AtomicU64,
     completions_total: AtomicU64,
@@ -971,10 +1218,16 @@ pub struct AtomicTelemetry {
     generated_tokens_total: AtomicU64,
     prefill_tokens_total: AtomicU64,
     generated_tokens_last_minute: AtomicU64,
+    uptime_seconds_bits: AtomicU64,
     first_response_median_seconds_bits: AtomicU64,
     first_response_samples: AtomicU64,
     decode_tok_per_sec_bits: AtomicU64,
     prefill_tok_per_sec_bits: AtomicU64,
+    reused_tok_per_sec_bits: AtomicU64,
+    recent_cache_hit_ratio_bits: AtomicU64,
+    has_recent_cache_hit: AtomicBool,
+    kv_eviction_pressure: AtomicBool,
+    restarts_total: AtomicU64,
     cache_hits_total: AtomicU64,
     cache_lookups_total: AtomicU64,
     cache_reused_tokens_total: AtomicU64,
@@ -998,6 +1251,7 @@ impl AtomicTelemetry {
             health: AtomicU8::new(HealthState::Healthy as u8),
             consecutive_failures: AtomicU32::new(0),
             last_scrape_unix_ms: AtomicU64::new(0),
+            scrape_seq: AtomicU64::new(0),
             max_concurrency: AtomicUsize::new(0),
             dispatched_total: AtomicU64::new(0),
             completions_total: AtomicU64::new(0),
@@ -1022,10 +1276,16 @@ impl AtomicTelemetry {
             generated_tokens_total: AtomicU64::new(0),
             prefill_tokens_total: AtomicU64::new(0),
             generated_tokens_last_minute: AtomicU64::new(0),
+            uptime_seconds_bits: AtomicU64::new(0.0f64.to_bits()),
             first_response_median_seconds_bits: AtomicU64::new(0.0f64.to_bits()),
             first_response_samples: AtomicU64::new(0),
             decode_tok_per_sec_bits: AtomicU64::new(0.0f64.to_bits()),
             prefill_tok_per_sec_bits: AtomicU64::new(0.0f64.to_bits()),
+            reused_tok_per_sec_bits: AtomicU64::new(0.0f64.to_bits()),
+            recent_cache_hit_ratio_bits: AtomicU64::new(0.0f64.to_bits()),
+            has_recent_cache_hit: AtomicBool::new(false),
+            kv_eviction_pressure: AtomicBool::new(false),
+            restarts_total: AtomicU64::new(0),
             cache_hits_total: AtomicU64::new(0),
             cache_lookups_total: AtomicU64::new(0),
             cache_reused_tokens_total: AtomicU64::new(0),
@@ -1056,6 +1316,19 @@ impl AtomicTelemetry {
     #[inline]
     pub fn completions_total(&self) -> u64 {
         self.completions_total.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn restarts_total(&self) -> u64 {
+        self.restarts_total.load(Ordering::Relaxed)
+    }
+
+    /// Allocate a monotonically increasing scrape sequence number before issuing
+    /// an HTTP `/metrics` request so out-of-order concurrent scrapes cannot regress
+    /// counters or trigger false-positive restarts.
+    #[inline]
+    pub fn begin_scrape(&self) -> u64 {
+        self.scrape_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     #[inline]
@@ -1093,6 +1366,44 @@ impl AtomicTelemetry {
         scrape_completions_baseline: u64,
         now: Instant,
     ) -> bool {
+        self.update_flare_metrics_with_outcome_at(m, scrape_completions_baseline, now)
+            .health_transitioned
+    }
+
+    /// Apply freshly scraped `FlareMetrics` atomically and return both health-transition
+    /// and backend-restart signals (`flare_uptime_seconds` / monotonic counter reset).
+    pub fn update_flare_metrics_with_outcome_at(
+        &self,
+        m: &FlareMetrics,
+        scrape_completions_baseline: u64,
+        now: Instant,
+    ) -> ScrapeOutcome {
+        let seq = self.begin_scrape();
+        self.update_flare_metrics_with_seq_at(m, scrape_completions_baseline, seq, now)
+    }
+
+    /// Apply freshly scraped `FlareMetrics` ordered by `scrape_seq` (captured via
+    /// [`Self::begin_scrape`] before the HTTP request). Stale out-of-order scrapes are
+    /// ignored without mutating gauges, rates, or restart counters.
+    pub fn update_flare_metrics_with_seq_at(
+        &self,
+        m: &FlareMetrics,
+        scrape_completions_baseline: u64,
+        scrape_seq: u64,
+        now: Instant,
+    ) -> ScrapeOutcome {
+        let mut rate_guard = self.rate_state.lock().unwrap_or_else(|e| e.into_inner());
+        if scrape_seq != 0 && scrape_seq < rate_guard.last_applied_scrape_seq {
+            return ScrapeOutcome {
+                health_transitioned: false,
+                restarted: false,
+                stale: true,
+            };
+        }
+        if scrape_seq != 0 {
+            rate_guard.last_applied_scrape_seq = scrape_seq;
+        }
+
         let prev_preempt = self
             .preemptions_total
             .swap(m.preemptions_total, Ordering::AcqRel);
@@ -1141,23 +1452,41 @@ impl AtomicTelemetry {
             .store(m.prefill_tokens_total, Ordering::Release);
         self.generated_tokens_last_minute
             .store(m.generated_tokens_last_minute, Ordering::Release);
+        self.uptime_seconds_bits
+            .store(clean_f64(m.uptime_seconds).to_bits(), Ordering::Release);
         self.first_response_median_seconds_bits.store(
             clean_f64(m.first_response_median_seconds).to_bits(),
             Ordering::Release,
         );
         self.first_response_samples
             .store(m.first_response_samples, Ordering::Release);
-        {
-            let mut rate_guard = self.rate_state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((decode_tps, prefill_tps)) =
-                rate_guard.update(m.generated_tokens_total, m.prefill_tokens_total, now)
-            {
-                self.decode_tok_per_sec_bits
-                    .store(clean_f64(decode_tps).to_bits(), Ordering::Release);
-                self.prefill_tok_per_sec_bits
-                    .store(clean_f64(prefill_tps).to_bits(), Ordering::Release);
+
+        let upd = rate_guard.update(m, now);
+        if upd.updated_rates {
+            self.decode_tok_per_sec_bits
+                .store(clean_f64(upd.decode_tps).to_bits(), Ordering::Release);
+            self.prefill_tok_per_sec_bits
+                .store(clean_f64(upd.prefill_tps).to_bits(), Ordering::Release);
+            self.reused_tok_per_sec_bits
+                .store(clean_f64(upd.reused_tps).to_bits(), Ordering::Release);
+            match upd.recent_cache_hit_ratio {
+                Some(r) => {
+                    self.recent_cache_hit_ratio_bits
+                        .store(r.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+                    self.has_recent_cache_hit.store(true, Ordering::Release);
+                }
+                None => {
+                    self.has_recent_cache_hit.store(false, Ordering::Release);
+                }
             }
+            self.kv_eviction_pressure
+                .store(upd.kv_eviction_pressure, Ordering::Release);
         }
+        if upd.restarted {
+            self.restarts_total.fetch_add(1, Ordering::Relaxed);
+        }
+        let restarted = upd.restarted;
+
         self.cache_hits_total
             .store(m.cache_hits_total, Ordering::Release);
         self.cache_lookups_total
@@ -1186,7 +1515,12 @@ impl AtomicTelemetry {
             HealthState::Healthy
         };
         let prev = HealthState::from_u8(self.health.swap(next as u8, Ordering::AcqRel));
-        prev != next
+        drop(rate_guard);
+        ScrapeOutcome {
+            health_transitioned: prev != next,
+            restarted,
+            stale: false,
+        }
     }
 
     /// Mark a generic OpenAI backend (without `/metrics`) healthy after a successful probe.
@@ -1227,11 +1561,15 @@ impl AtomicTelemetry {
 
     fn clear_token_rates(&self) {
         let mut rate_guard = self.rate_state.lock().unwrap_or_else(|e| e.into_inner());
-        rate_guard.reset();
+        rate_guard.reset_live_rates();
         self.decode_tok_per_sec_bits
             .store(0.0f64.to_bits(), Ordering::Release);
         self.prefill_tok_per_sec_bits
             .store(0.0f64.to_bits(), Ordering::Release);
+        self.reused_tok_per_sec_bits
+            .store(0.0f64.to_bits(), Ordering::Release);
+        self.has_recent_cache_hit.store(false, Ordering::Release);
+        self.kv_eviction_pressure.store(false, Ordering::Release);
     }
 
     /// Update cached `/v1/models` payload and auto-detect `flare.max_concurrency`.
@@ -1310,6 +1648,18 @@ impl AtomicTelemetry {
             prefill_tok_per_sec: f64::from_bits(
                 self.prefill_tok_per_sec_bits.load(Ordering::Acquire),
             ),
+            reused_tok_per_sec: f64::from_bits(
+                self.reused_tok_per_sec_bits.load(Ordering::Acquire),
+            ),
+            recent_cache_hit_ratio: if self.has_recent_cache_hit.load(Ordering::Acquire) {
+                Some(f64::from_bits(
+                    self.recent_cache_hit_ratio_bits.load(Ordering::Acquire),
+                ))
+            } else {
+                None
+            },
+            kv_eviction_pressure: self.kv_eviction_pressure.load(Ordering::Acquire),
+            restarts_total: self.restarts_total.load(Ordering::Relaxed),
             flare: FlareMetrics {
                 scraped: self.scraped.load(Ordering::Acquire),
                 active_requests: self.active_requests.load(Ordering::Acquire),
@@ -1333,6 +1683,8 @@ impl AtomicTelemetry {
                 generated_tokens_last_minute: self
                     .generated_tokens_last_minute
                     .load(Ordering::Acquire),
+                uptime_seconds: f64::from_bits(self.uptime_seconds_bits.load(Ordering::Acquire)),
+                uptime_observed: false,
                 first_response_median_seconds: f64::from_bits(
                     self.first_response_median_seconds_bits
                         .load(Ordering::Acquire),
@@ -1365,10 +1717,34 @@ pub async fn poll_backend_once(
     unhealthy_threshold: u32,
     probe_timeout: Duration,
 ) {
+    poll_backend_once_with_router(
+        client,
+        backend,
+        None,
+        fetch_models,
+        unhealthy_threshold,
+        probe_timeout,
+    )
+    .await;
+}
+
+/// Perform one `/metrics` + optional `/v1/models` poll against a single backend,
+/// automatically clearing stale warm-prefix entries on `router` when a backend restart
+/// is detected (`flare_uptime_seconds` drop or monotonic cache-counter reset).
+pub async fn poll_backend_once_with_router(
+    client: &HttpClient,
+    backend: &BackendNode,
+    router: Option<&Router>,
+    fetch_models: bool,
+    unhealthy_threshold: u32,
+    probe_timeout: Duration,
+) {
     let metrics_url = format!("{}/metrics", backend.url);
     let mut metrics_ok = false;
     let mut transitioned = false;
+    let mut restarted = false;
 
+    let scrape_seq = backend.telemetry.begin_scrape();
     let comp_before = backend.telemetry.completions_total();
     if let Some((status, body)) = http_get_bytes(client, &metrics_url, "*/*", probe_timeout).await
         && status.is_success()
@@ -1376,16 +1752,28 @@ pub async fn poll_backend_once(
         let text = String::from_utf8_lossy(&body);
         let parsed = parse_flare_metrics(&text);
         if parsed.scraped {
-            backend.telemetry.update_raw_prometheus(text.into_owned());
-            transitioned = backend
-                .telemetry
-                .update_flare_metrics_with_baseline(&parsed, comp_before);
+            let outcome = backend.telemetry.update_flare_metrics_with_seq_at(
+                &parsed,
+                comp_before,
+                scrape_seq,
+                Instant::now(),
+            );
+            if !outcome.stale {
+                backend.telemetry.update_raw_prometheus(text.into_owned());
+                transitioned = outcome.health_transitioned;
+                restarted = outcome.restarted;
+                if outcome.restarted
+                    && let Some(r) = router
+                {
+                    r.on_backend_restarted(backend.index);
+                }
+            }
             metrics_ok = true;
         }
     }
 
-    // Fetch `/v1/models` on startup, health transitions, periodic refresh, or generic fallback.
-    if fetch_models || transitioned || !metrics_ok {
+    // Fetch `/v1/models` on startup, health transitions, restarts, periodic refresh, or generic fallback.
+    if fetch_models || transitioned || restarted || !metrics_ok {
         let models_url = format!("{}/v1/models", backend.url);
         if let Some((status, body)) =
             http_get_bytes(client, &models_url, "*/*", probe_timeout).await
@@ -1499,6 +1887,63 @@ pub fn spawn_scrapers_live(
                     let fetch_models = tick_count.is_multiple_of(models_every_ticks);
                     let thr = threshold.load(Ordering::Acquire);
                     poll_backend_once(&client, &backend, fetch_models, thr, probe_timeout).await;
+                }
+            })
+        })
+        .collect()
+}
+
+/// Spawn one background scraper task per backend for `router`, reading its live-reloadable
+/// `unhealthy_threshold` and automatically clearing warm prefix entries on detected restarts.
+pub fn spawn_scrapers_for_router(
+    client: HttpClient,
+    router: Arc<Router>,
+    interval: Duration,
+) -> Vec<JoinHandle<()>> {
+    if interval.is_zero() {
+        return Vec::new();
+    }
+    let probe_timeout = interval.clamp(Duration::from_millis(500), Duration::from_secs(3));
+    let models_every_ticks: u64 = (5_000 / interval.as_millis().max(1) as u64).max(1);
+    let threshold = router.unhealthy_threshold_atomic();
+
+    router
+        .backends()
+        .iter()
+        .cloned()
+        .map(|backend| {
+            let client = client.clone();
+            let router = Arc::clone(&router);
+            let threshold = Arc::clone(&threshold);
+            tokio::spawn(async move {
+                let thr = threshold.load(Ordering::Acquire);
+                poll_backend_once_with_router(
+                    &client,
+                    &backend,
+                    Some(&router),
+                    true,
+                    thr,
+                    probe_timeout,
+                )
+                .await;
+                let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                let mut tick_count: u64 = 0;
+                loop {
+                    ticker.tick().await;
+                    tick_count = tick_count.wrapping_add(1);
+                    let fetch_models = tick_count.is_multiple_of(models_every_ticks);
+                    let thr = threshold.load(Ordering::Acquire);
+                    poll_backend_once_with_router(
+                        &client,
+                        &backend,
+                        Some(&router),
+                        fetch_models,
+                        thr,
+                        probe_timeout,
+                    )
+                    .await;
                 }
             })
         })

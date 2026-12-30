@@ -1,13 +1,15 @@
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
+use std::hash::BuildHasher;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::header::{
@@ -25,22 +27,24 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+use tokio::task::JoinHandle;
 
 use crate::config::{IrisFileConfig, ReloadFallbacks};
 use crate::metrics::{
     HealthState, HttpClient, aggregate_json_metrics_with_healthy_count,
-    aggregate_prometheus_metrics_with_healthy_count, fetch_backend_text, poll_backend_once,
-    spawn_scrapers_live,
+    aggregate_prometheus_metrics_with_healthy_count, fetch_backend_text,
+    poll_backend_once_with_router, spawn_scrapers_for_router,
 };
-use crate::prefix::{PrefixAnalysis, extract_request_prefix};
 use crate::router::{
-    ReloadSummary, RequestLease, Router, prepare_alias_request, rewrite_json_model,
+    ProxyBodyPrep, ReloadSummary, RequestLease, Router, prepare_proxy_request,
+    rewrite_json_model_in_place,
 };
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 30_000;
 pub const HEADER_ROUTER_BACKEND: &str = "x-iris-backend";
 pub const HEADER_ROUTER_REASON: &str = "x-iris-reason";
+pub const HEADER_REQUEST_ID: &str = "x-request-id";
 
 const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "connection",
@@ -124,6 +128,8 @@ pub struct ProxyState {
     pub config: ProxyConfig,
     shutting_down: AtomicBool,
     reload_lock: AsyncMutex<()>,
+    request_id_nonce: u32,
+    request_seq: AtomicU64,
 }
 
 impl ProxyState {
@@ -135,13 +141,54 @@ impl ProxyState {
             .pool_max_idle_per_host(64)
             .pool_idle_timeout(Duration::from_secs(90))
             .build(connector);
+        let mut h = blake3::Hasher::new();
+        h.update(b"iris-req-id-v1:");
+        h.update(&std::process::id().to_le_bytes());
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        h.update(&now_ns.to_le_bytes());
+        static PROXY_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let inst = PROXY_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        h.update(&inst.to_le_bytes());
+        let rand_a = RandomState::new().hash_one(inst);
+        let rand_b = RandomState::new().hash_one(now_ns);
+        h.update(&rand_a.to_le_bytes());
+        h.update(&rand_b.to_le_bytes());
+        let digest = h.finalize();
+        let b = digest.as_bytes();
+        let request_id_nonce = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         Arc::new(Self {
             router,
             client,
             config,
             shutting_down: AtomicBool::new(false),
             reload_lock: AsyncMutex::new(()),
+            request_id_nonce,
+            request_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Preserve a single valid caller-supplied `x-request-id` (1..=128 printable ASCII chars,
+    /// no whitespace/control chars) or generate a compact collision-resistant `iris-*` ID.
+    /// Ambiguous duplicate `x-request-id` headers are replaced with a fresh generated ID.
+    pub fn resolve_request_id(&self, headers: &http::HeaderMap) -> String {
+        let mut iter = headers.get_all(HEADER_REQUEST_ID).iter();
+        if let Some(val) = iter.next()
+            && iter.next().is_none()
+            && let Ok(raw) = val.to_str()
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 128
+                && trimmed.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return trimmed.to_owned();
+            }
+        }
+        let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
+        format!("iris-{:08x}-{seq:08x}", self.request_id_nonce)
     }
 
     #[inline]
@@ -170,9 +217,18 @@ impl ProxyState {
         let mut handles = Vec::with_capacity(self.router.backends().len());
         for backend in self.router.backends() {
             let client = self.client.clone();
+            let router = Arc::clone(&self.router);
             let backend = Arc::clone(backend);
             handles.push(tokio::spawn(async move {
-                poll_backend_once(&client, &backend, fetch_models, threshold, timeout).await;
+                poll_backend_once_with_router(
+                    &client,
+                    &backend,
+                    Some(&router),
+                    fetch_models,
+                    threshold,
+                    timeout,
+                )
+                .await;
             }));
         }
         for h in handles {
@@ -372,6 +428,16 @@ pub async fn serve(
     serve_with_admin(listener, None, state, shutdown, std::future::pending()).await
 }
 
+struct ScraperGuard(Vec<JoinHandle<()>>);
+
+impl Drop for ScraperGuard {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 /// Run the `iris` HTTP/1.1 + SSE server with an optional dedicated `--admin-listen` listener,
 /// graceful connection draining on `shutdown`, and immediate exit if `force_shutdown` resolves
 /// during the drain window.
@@ -388,12 +454,11 @@ pub async fn serve_with_admin(
             .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))?;
     }
 
-    let scrapers = spawn_scrapers_live(
+    let scrapers = ScraperGuard(spawn_scrapers_for_router(
         state.client.clone(),
-        state.router.backends().to_vec(),
+        Arc::clone(&state.router),
         state.config.metrics_interval,
-        state.router.unhealthy_threshold_atomic(),
-    );
+    ));
 
     let active_conns = Arc::new(AtomicUsize::new(0));
     let drained_notify = Arc::new(Notify::new());
@@ -440,9 +505,7 @@ pub async fn serve_with_admin(
     drop(listener);
     drop(admin_listener);
     state.shutting_down.store(true, Ordering::Release);
-    for handle in scrapers {
-        handle.abort();
-    }
+    drop(scrapers);
     let _ = shutdown_tx.send(true);
 
     let remaining = active_conns.load(Ordering::Acquire);
@@ -466,12 +529,14 @@ async fn handle_request(
 ) -> Response<ProxyBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
+    let request_id = state.resolve_request_id(req.headers());
 
     if path == "/admin" || path.starts_with("/admin/") {
-        return handle_admin_request(state, &req, &method, &path, peer, is_admin_listener).await;
+        let resp = handle_admin_request(state, &req, &method, &path, peer, is_admin_listener).await;
+        return attach_request_id(resp, &request_id);
     }
 
-    match (&method, path.as_str()) {
+    let resp = match (&method, path.as_str()) {
         (&Method::GET, "/health") | (&Method::GET, "/healthz") => {
             let shutting_down = state.is_shutting_down();
             let healthy = state.router.healthy_count();
@@ -505,14 +570,19 @@ async fn handle_request(
         (&Method::GET, "/v1/models") => handle_models(state).await,
         (&Method::POST, "/v1/chat/completions")
         | (&Method::POST, "/v1/completions")
-        | (&Method::POST, "/v1/responses") => handle_routed_proxy(state, req, true).await,
-        _ if path.starts_with("/v1/") => handle_routed_proxy(state, req, false).await,
+        | (&Method::POST, "/v1/responses") => {
+            return handle_routed_proxy(state, req, true, request_id).await;
+        }
+        _ if path.starts_with("/v1/") => {
+            return handle_routed_proxy(state, req, false, request_id).await;
+        }
         _ => json_error(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             &format!("Unknown endpoint: {method} {path}"),
         ),
-    }
+    };
+    attach_request_id(resp, &request_id)
 }
 
 fn extract_bearer_token(headers: &http::HeaderMap) -> Option<&str> {
@@ -961,6 +1031,7 @@ async fn handle_routed_proxy(
     state: Arc<ProxyState>,
     req: Request<Incoming>,
     extract_prefix: bool,
+    request_id: String,
 ) -> Response<ProxyBody> {
     let (parts, incoming_body) = req.into_parts();
     let max_bytes = state.config.max_body_bytes;
@@ -968,43 +1039,37 @@ async fn handle_routed_proxy(
     let raw_body_bytes = match Limited::new(incoming_body, max_bytes).collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
-            return json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "invalid_request_error",
-                &format!("Request body exceeds max_body_bytes ({max_bytes} bytes)"),
+            return attach_request_id(
+                json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "invalid_request_error",
+                    &format!("Request body exceeds max_body_bytes ({max_bytes} bytes)"),
+                ),
+                &request_id,
             );
         }
     };
 
     let router_cfg = state.router.config();
-    let (body_bytes, base_body_rewritten, deferred_alias) =
+    let (body_bytes, base_body_rewritten, mut deferred_alias, analysis) =
         if parts.method == Method::POST && !raw_body_bytes.is_empty() {
-            match prepare_alias_request(&raw_body_bytes, &router_cfg.aliases) {
-                Some(prepared) => (
-                    prepared.body,
+            match prepare_proxy_request(&raw_body_bytes, &router_cfg.aliases, extract_prefix) {
+                ProxyBodyPrep::Passthrough { analysis } => (raw_body_bytes, false, None, analysis),
+                ProxyBodyPrep::SingleTarget { body, analysis } => (body, true, None, analysis),
+                ProxyBodyPrep::MultiTarget {
+                    alias,
+                    deferred_json,
+                    analysis,
+                } => (
+                    raw_body_bytes,
                     true,
-                    prepared
-                        .deferred_json
-                        .map(|json| (prepared.alias.clone(), json)),
+                    Some((alias.clone(), deferred_json)),
+                    analysis,
                 ),
-                None => (raw_body_bytes, false, None),
             }
         } else {
-            (raw_body_bytes, false, None)
+            (raw_body_bytes, false, None, None)
         };
-
-    let analysis: Option<PrefixAnalysis> = if extract_prefix && !body_bytes.is_empty() {
-        Some(extract_request_prefix(&body_bytes))
-    } else if !body_bytes.is_empty() && parts.method == Method::POST {
-        // Lightweight model extraction for pass-through POST `/v1/*` routes.
-        let a = extract_request_prefix(&body_bytes);
-        a.model.map(|model| PrefixAnalysis {
-            model: Some(model),
-            ..Default::default()
-        })
-    } else {
-        None
-    };
 
     let path_and_query = parts
         .uri
@@ -1022,7 +1087,7 @@ async fn handle_routed_proxy(
         exclude_mask |= 1u64 << lease.backend_idx();
 
         let (attempt_body, body_rewritten) =
-            if let Some((ref alias, ref base_json)) = deferred_alias {
+            if let Some((ref alias, ref mut base_json)) = deferred_alias {
                 let model_ids = lease.backend().telemetry.models_cache().model_ids;
                 let resolved = alias.resolve_backend_model(&model_ids).or_else(|| {
                     if alias.is_wildcard() {
@@ -1031,12 +1096,13 @@ async fn handle_routed_proxy(
                         Some(alias.target_model.clone())
                     }
                 });
-                match resolved
-                    .as_deref()
-                    .and_then(|target| rewrite_json_model(base_json, target))
-                {
+                let serialized = match resolved.as_deref() {
+                    Some(target) => rewrite_json_model_in_place(base_json, target),
+                    None => rewrite_json_model_in_place(base_json, &alias.alias),
+                };
+                match serialized {
                     Some(rewritten) => (rewritten, true),
-                    None => (body_bytes.clone(), base_body_rewritten),
+                    None => (body_bytes.clone(), false),
                 }
             } else {
                 (body_bytes.clone(), base_body_rewritten)
@@ -1049,7 +1115,7 @@ async fn handle_routed_proxy(
 
         if let Some(hdrs) = up_builder.headers_mut() {
             for (k, v) in &parts.headers {
-                if is_stripped_request_header(k, &dynamic_hop) {
+                if is_stripped_request_header(k, &dynamic_hop) || k.as_str() == HEADER_REQUEST_ID {
                     continue;
                 }
                 if body_rewritten && *k == CONTENT_LENGTH {
@@ -1060,16 +1126,22 @@ async fn handle_routed_proxy(
             if body_rewritten {
                 hdrs.insert(CONTENT_LENGTH, HeaderValue::from(attempt_body.len()));
             }
+            if let Ok(hv) = HeaderValue::from_str(&request_id) {
+                hdrs.insert(HeaderName::from_static(HEADER_REQUEST_ID), hv);
+            }
         }
 
         let up_req = match up_builder.body(Full::new(attempt_body)) {
             Ok(r) => r,
             Err(err) => {
                 lease.mark_completed();
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    &format!("Invalid upstream request: {err}"),
+                return attach_request_id(
+                    json_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        &format!("Invalid upstream request: {err}"),
+                    ),
+                    &request_id,
                 );
             }
         };
@@ -1086,7 +1158,9 @@ async fn handle_routed_proxy(
                 let mut resp_builder = Response::builder().status(up_parts.status);
                 if let Some(hdrs) = resp_builder.headers_mut() {
                     for (k, v) in &up_parts.headers {
-                        if is_stripped_response_header(k, &resp_dynamic_hop) {
+                        if is_stripped_response_header(k, &resp_dynamic_hop)
+                            || k.as_str() == HEADER_REQUEST_ID
+                        {
                             continue;
                         }
                         hdrs.append(k.clone(), v.clone());
@@ -1098,6 +1172,9 @@ async fn handle_routed_proxy(
                         HeaderName::from_static(HEADER_ROUTER_REASON),
                         HeaderValue::from_static(reason_str),
                     );
+                    if let Ok(hv) = HeaderValue::from_str(&request_id) {
+                        hdrs.insert(HeaderName::from_static(HEADER_REQUEST_ID), hv);
+                    }
                 }
 
                 // For HEAD / 204 / 304 responses without body bytes, mark first byte now.
@@ -1131,11 +1208,22 @@ async fn handle_routed_proxy(
         }
     }
 
-    json_error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "server_error",
-        "No healthy backends available",
+    attach_request_id(
+        json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "No healthy backends available",
+        ),
+        &request_id,
     )
+}
+
+fn attach_request_id(mut resp: Response<ProxyBody>, request_id: &str) -> Response<ProxyBody> {
+    if let Ok(hv) = HeaderValue::from_str(request_id) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(HEADER_REQUEST_ID), hv);
+    }
+    resp
 }
 
 fn collect_connection_headers(headers: &http::HeaderMap) -> HashSet<String> {

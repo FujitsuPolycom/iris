@@ -380,6 +380,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(unix)]
+async fn wait_unix_shutdown_signal(
+    sigint: &mut Option<tokio::signal::unix::Signal>,
+    sigterm: &mut Option<tokio::signal::unix::Signal>,
+) {
+    let int_fut = async {
+        if let Some(sig) = sigint.as_mut() {
+            sig.recv().await;
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    };
+    let term_fut = async {
+        if let Some(sig) = sigterm.as_mut() {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = int_fut => {}
+        _ = term_fut => {}
+    }
+}
+
 fn spawn_shutdown_signals(
     shutdown_timeout_ms: u64,
 ) -> (
@@ -397,37 +422,14 @@ fn spawn_shutdown_signals(
             let mut sigint =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
 
-            let wait_unix =
-                async |sigint: &mut Option<tokio::signal::unix::Signal>,
-                       sigterm: &mut Option<tokio::signal::unix::Signal>| {
-                    let int_fut = async {
-                        if let Some(sig) = sigint.as_mut() {
-                            sig.recv().await;
-                        } else {
-                            let _ = tokio::signal::ctrl_c().await;
-                        }
-                    };
-                    let term_fut = async {
-                        if let Some(sig) = sigterm.as_mut() {
-                            sig.recv().await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    };
-                    tokio::select! {
-                        _ = int_fut => {}
-                        _ = term_fut => {}
-                    }
-                };
-
-            wait_unix(&mut sigint, &mut sigterm).await;
+            wait_unix_shutdown_signal(&mut sigint, &mut sigterm).await;
             eprintln!(
                 "iris shutting down: stopped accepting new connections, draining active streams (timeout={}ms)...",
                 shutdown_timeout_ms
             );
             let _ = graceful_tx.send(());
 
-            wait_unix(&mut sigint, &mut sigterm).await;
+            wait_unix_shutdown_signal(&mut sigint, &mut sigterm).await;
             eprintln!("iris received second shutdown signal; forcing immediate exit");
             let _ = force_tx.send(());
         }

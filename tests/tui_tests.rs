@@ -634,4 +634,54 @@ fn v04_target_specs_latency_formatting_draining_ttft_and_multi_url_tabs() {
     let err_frame = render_once_frame(&once_err, 100, 24);
     assert!(err_frame.contains("connection refused"));
     assert!(!err_frame.contains("Press q / Esc / Ctrl-C"));
+
+    // v0.5.0 `/status` JSON renders live reuse tok/s and KV eviction alarm cleanly.
+    let v05 = r#"{
+        "status": "ok",
+        "uptime_s": 120.0,
+        "policy": "soft-pd",
+        "healthy_backends": 1,
+        "total_backends": 1,
+        "total_decode_tok_per_sec": 300.0,
+        "total_reused_tok_per_sec": 12400.0,
+        "backends": [{
+            "id": "pair-a",
+            "url": "http://192.0.2.10:8053",
+            "weight": 1.0,
+            "health": "healthy",
+            "reused_tok_per_sec": 12400.0,
+            "recent_cache_hit_ratio": 0.18,
+            "kv_eviction_pressure": true,
+            "restarts_total": 1,
+            "telemetry": {
+                "scraped": true,
+                "total_kv_tokens": 1000000,
+                "kv_cache_usage_ratio": 0.94,
+                "cached_kv_tokens": 150000
+            }
+        }]
+    }"#;
+    let snap_v05: StatusSnapshot = serde_json::from_str(v05).expect("v0.5.0 JSON should parse");
+    assert!((snap_v05.total_reused_tok_per_sec() - 12_400.0).abs() < 1e-6);
+    assert!(snap_v05.backends[0].kv_eviction_pressure);
+    assert!((snap_v05.backends[0].cache_hit_rate().unwrap() - 0.18).abs() < 1e-6);
+
+    let mut app_v05 = TopApp::new("http://192.0.2.10:8055".to_owned(), 250, true);
+    app_v05.apply_snapshot(snap_v05);
+    let wide_v05 = render_once_frame(&app_v05, 128, 30);
+    assert!(wide_v05.contains("12.4K/s reuse"));
+    assert!(wide_v05.contains("evict"));
+    assert!(wide_v05.contains("rst:1"));
+    assert!(wide_v05.contains("18%"));
+
+    // Narrow 80x24 terminal uses compact Card 2 reuse rate and compact "ev" + "r1" badges.
+    let narrow_v05 = render_once_frame(&app_v05, 80, 24);
+    assert!(narrow_v05.contains("12.4K/s"));
+    assert!(narrow_v05.contains("ev"));
+    assert!(narrow_v05.contains("r1"));
+
+    // Mega/Giga token-rate formatting scales cleanly.
+    assert_eq!(iris::tui::format_tok_rate(1_500_000.0), "1.50M");
+    assert_eq!(iris::tui::format_tok_rate(25_400_000.0), "25.4M");
+    assert_eq!(iris::tui::format_tok_rate(2_500_000_000.0), "2.50B");
 }

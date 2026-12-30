@@ -21,8 +21,10 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 
+use iris::IrisBuilder;
 use iris::proxy::{
-    HEADER_ROUTER_BACKEND, HEADER_ROUTER_REASON, ProxyConfig, ProxyState, serve, serve_with_admin,
+    HEADER_REQUEST_ID, HEADER_ROUTER_BACKEND, HEADER_ROUTER_REASON, ProxyConfig, ProxyState, serve,
+    serve_with_admin,
 };
 use iris::router::{Router, RouterConfig, RoutingPolicy, parse_backend_spec, parse_model_alias};
 
@@ -57,6 +59,8 @@ struct MockBackend {
     gate_second_chunk: Arc<Notify>,
     use_gates: Arc<AtomicBool>,
     last_chat_body: Arc<Mutex<Option<serde_json::Value>>>,
+    last_request_id: Arc<Mutex<Option<String>>>,
+    uptime_metric: Arc<AtomicU64>,
     shutdown: Arc<Notify>,
 }
 
@@ -82,6 +86,8 @@ impl MockBackend {
         let gate_second_chunk = Arc::new(Notify::new());
         let use_gates = Arc::new(AtomicBool::new(false));
         let last_chat_body = Arc::new(Mutex::new(None));
+        let last_request_id = Arc::new(Mutex::new(None));
+        let uptime_metric = Arc::new(AtomicU64::new(1200));
         let shutdown = Arc::new(Notify::new());
 
         let name = name.to_owned();
@@ -95,6 +101,8 @@ impl MockBackend {
         let g2_c = Arc::clone(&gate_second_chunk);
         let ug_c = Arc::clone(&use_gates);
         let last_body_c = Arc::clone(&last_chat_body);
+        let last_req_id_c = Arc::clone(&last_request_id);
+        let uptime_c = Arc::clone(&uptime_metric);
         let shut_c = Arc::clone(&shutdown);
 
         tokio::spawn(async move {
@@ -119,6 +127,8 @@ impl MockBackend {
                         let g2 = Arc::clone(&g2_c);
                         let ug = Arc::clone(&ug_c);
                         let last_body = Arc::clone(&last_body_c);
+                        let last_req_id = Arc::clone(&last_req_id_c);
+                        let uptime = Arc::clone(&uptime_c);
                         let shut = Arc::clone(&shut_c);
                         tokio::spawn(async move {
                             let svc = service_fn(move |req: Request<Incoming>| {
@@ -133,6 +143,8 @@ impl MockBackend {
                                 let g2 = Arc::clone(&g2);
                                 let ug = Arc::clone(&ug);
                                 let last_body = Arc::clone(&last_body);
+                                let last_req_id = Arc::clone(&last_req_id);
+                                let uptime = Arc::clone(&uptime);
                                 async move {
                                     if !alive.load(Ordering::Acquire) {
                                         return Ok::<_, Infallible>(
@@ -144,6 +156,14 @@ impl MockBackend {
                                     }
                                     let path = req.uri().path().to_owned();
                                     let query = req.uri().query().unwrap_or("").to_owned();
+                                    if let Some(rid) = req
+                                        .headers()
+                                        .get(HEADER_REQUEST_ID)
+                                        .and_then(|v| v.to_str().ok())
+                                        && let Ok(mut guard) = last_req_id.lock()
+                                    {
+                                        *guard = Some(rid.to_owned());
+                                    }
                                     let accept_json = req
                                         .headers()
                                         .get_all(ACCEPT)
@@ -199,10 +219,13 @@ impl MockBackend {
                                                     .unwrap());
                                             }
                                             let active_val = active.load(Ordering::Acquire);
+                                            let uptime_val = uptime.load(Ordering::Acquire);
                                             let body = format!(
                                                 "# HELP flare_active_requests Active requests.\n\
                                                  # TYPE flare_active_requests gauge\n\
                                                  flare_active_requests {active_val}\n\
+                                                 # TYPE flare_uptime_seconds gauge\n\
+                                                 flare_uptime_seconds {uptime_val}\n\
                                                  # TYPE flare_pending_requests gauge\n\
                                                  flare_pending_requests 0\n\
                                                  # TYPE flare_parked_requests gauge\n\
@@ -321,6 +344,7 @@ impl MockBackend {
                                             Ok(Response::builder()
                                                 .status(StatusCode::OK)
                                                 .header(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"))
+                                                .header(HEADER_REQUEST_ID, HeaderValue::from_static("upstream-spoofed"))
                                                 .body(ChannelBody { rx })
                                                 .unwrap())
                                         }
@@ -360,6 +384,8 @@ impl MockBackend {
             gate_second_chunk,
             use_gates,
             last_chat_body,
+            last_request_id,
+            uptime_metric,
             shutdown,
         }
     }
@@ -2040,4 +2066,307 @@ async fn integration_force_shutdown_and_shutdown_timeout_bound_stuck_streams() {
     assert!(res2.is_ok());
 
     b0.stop();
+}
+
+#[tokio::test]
+async fn integration_request_id_propagation_failover_and_embedded_iris_builder() {
+    let b0 = MockBackend::start("pair-a", 16, 0).await;
+    let b1 = MockBackend::start("pair-b", 16, 0).await;
+
+    let specs = vec![
+        parse_backend_spec(&format!("pair-a={}", b0.url()), 0).unwrap(),
+        parse_backend_spec(&format!("pair-b={}", b1.url()), 1).unwrap(),
+    ];
+    let server = IrisBuilder::new(specs)
+        .router_config(RouterConfig {
+            policy: RoutingPolicy::SoftPd,
+            ..Default::default()
+        })
+        .proxy_config(ProxyConfig {
+            metrics_interval: Duration::ZERO,
+            max_body_bytes: 2048,
+            ..Default::default()
+        })
+        .build()
+        .expect("IrisBuilder should build server");
+    server.state().poll_all_once(true).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let _ = server
+            .serve(
+                listener,
+                None,
+                async move {
+                    let _ = shut_rx.await;
+                },
+                std::future::pending(),
+            )
+            .await;
+    });
+
+    let client = test_client();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "NemoChonk-Test",
+        "prompt": "Correlation test"
+    }))
+    .unwrap();
+
+    // 1. Missing x-request-id -> iris generates one, forwards it upstream, and echoes it back.
+    let r1 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(body.clone())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let gen_id = r1
+        .headers()
+        .get(HEADER_REQUEST_ID)
+        .expect("response must include generated x-request-id")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(gen_id.starts_with("iris-"));
+    let _ = r1.into_body().collect().await.unwrap();
+    assert_eq!(
+        b0.last_request_id.lock().unwrap().as_deref(),
+        Some(gen_id.as_str())
+    );
+
+    // 2. Caller-supplied x-request-id is preserved end-to-end.
+    let r2 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .header(HEADER_REQUEST_ID, "client-trace-42")
+                .body(Full::new(Bytes::from(body.clone())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(
+        r2.headers().get_all(HEADER_REQUEST_ID).iter().count(),
+        1,
+        "upstream x-request-id must be deduplicated to a single response header"
+    );
+    assert_eq!(
+        r2.headers().get(HEADER_REQUEST_ID).unwrap(),
+        "client-trace-42"
+    );
+    let _ = r2.into_body().collect().await.unwrap();
+    assert_eq!(
+        b0.last_request_id.lock().unwrap().as_deref(),
+        Some("client-trace-42")
+    );
+
+    // 2b. Non-routed endpoints (/v1/models and local 404) also echo x-request-id.
+    let m_resp = client
+        .request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://{addr}/v1/models"))
+                .header(HEADER_REQUEST_ID, "models-trace-1")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(m_resp.status(), StatusCode::OK);
+    assert_eq!(
+        m_resp.headers().get(HEADER_REQUEST_ID).unwrap(),
+        "models-trace-1"
+    );
+
+    let nf_resp = client
+        .request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://{addr}/does-not-exist"))
+                .header(HEADER_REQUEST_ID, "notfound-trace-2")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nf_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        nf_resp.headers().get(HEADER_REQUEST_ID).unwrap(),
+        "notfound-trace-2"
+    );
+
+    // 3. Failover propagates the same x-request-id to the retry backend.
+    b0.stop();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let r3 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .header(HEADER_REQUEST_ID, "failover-trace-99")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert_eq!(r3.headers().get(HEADER_ROUTER_BACKEND).unwrap(), "pair-b");
+    assert_eq!(
+        r3.headers().get(HEADER_REQUEST_ID).unwrap(),
+        "failover-trace-99"
+    );
+    let _ = r3.into_body().collect().await.unwrap();
+    assert_eq!(
+        b1.last_request_id.lock().unwrap().as_deref(),
+        Some("failover-trace-99")
+    );
+
+    // 4. Local 413 and 503 error responses also echo x-request-id.
+    let too_big = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/completions"))
+                .header(HEADER_REQUEST_ID, "oversize-trace-7")
+                .body(Full::new(Bytes::from(vec![b'x'; 4096])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        too_big.headers().get(HEADER_REQUEST_ID).unwrap(),
+        "oversize-trace-7"
+    );
+
+    b1.stop();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let err_503 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .header(HEADER_REQUEST_ID, "down-trace-503")
+                .body(Full::new(Bytes::from(
+                    r#"{"model":"NemoChonk-Test","prompt":"hi"}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        err_503.headers().get(HEADER_REQUEST_ID).unwrap(),
+        "down-trace-503"
+    );
+
+    let _ = shut_tx.send(());
+    let _ = srv.await;
+
+    // 5. IrisServer::bind_and_serve rejects non-loopback admin_addr without admin_token
+    // before binding the main listener.
+    let bad_admin_srv = IrisBuilder::new(vec![
+        parse_backend_spec("pair-a=http://192.0.2.1:8000", 0).unwrap(),
+    ])
+    .build()
+    .unwrap();
+    let bind_err = bad_admin_srv
+        .bind_and_serve(
+            "127.0.0.1:0".parse().unwrap(),
+            Some("0.0.0.0:0".parse().unwrap()),
+            std::future::pending(),
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bind_err.kind(), std::io::ErrorKind::PermissionDenied);
+}
+
+#[tokio::test]
+async fn integration_backend_restart_auto_clears_warm_prefix_via_poll() {
+    let b0 = MockBackend::start("pair-a", 16, 0).await;
+    let b1 = MockBackend::start("pair-b", 16, 0).await;
+
+    let (addr, state, shutdown) = start_router(
+        vec![("pair-a", b0.url()), ("pair-b", b1.url())],
+        RouterConfig::default(),
+        ProxyConfig {
+            metrics_interval: Duration::ZERO,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let client = test_client();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "NemoChonk-Test",
+        "prompt": "W".repeat(800)
+    }))
+    .unwrap();
+
+    // Warm prefix onto pair-a.
+    let r1 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(body.clone())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.headers().get(HEADER_ROUTER_BACKEND).unwrap(), "pair-a");
+    let _ = r1.into_body().collect().await.unwrap();
+    assert!(!state.router.prefix_index().is_empty());
+
+    // Simulate pair-a restarting (uptime drops from 1200s -> 1s) and poll once.
+    b0.uptime_metric.store(1, Ordering::Release);
+    state.poll_all_once(false).await;
+
+    assert_eq!(
+        state.router.prefix_index().len(),
+        0,
+        "detected backend restart must clear pair-a's warm prefix entries automatically"
+    );
+
+    let st = client
+        .get(format!("http://{addr}/status").parse().unwrap())
+        .await
+        .unwrap();
+    let st_json: serde_json::Value =
+        serde_json::from_slice(&st.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(st_json["backends"][0]["restarts_total"], 1);
+    assert_eq!(st_json["backends"][0]["prefix_clears_total"], 1);
+
+    let prom = client
+        .get(format!("http://{addr}/metrics").parse().unwrap())
+        .await
+        .unwrap();
+    let prom_text = String::from_utf8(
+        prom.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(prom_text.contains("iris_backend_restarts_total{backend=\"pair-a\"} 1\n"));
+
+    shutdown.notify_waiters();
+    b0.stop();
+    b1.stop();
 }

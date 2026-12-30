@@ -25,7 +25,7 @@ const MAX_CANONICAL_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BACKENDS: usize = 64;
 
 /// Extracted canonical prefix representation for an inference request.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrefixAnalysis {
     pub model: Option<String>,
     /// Chained 64-bit hashes of full 256-byte canonical blocks (`H_0, H_1, ...`).
@@ -337,7 +337,123 @@ pub fn extract_request_prefix(body: &[u8]) -> PrefixAnalysis {
         Ok(r) => r,
         Err(_) => return PrefixAnalysis::default(),
     };
+    extract_from_raw_request(req)
+}
 
+#[derive(Deserialize, Default)]
+struct ModelOnlyRequest {
+    model: Option<String>,
+}
+
+/// Lightweight streaming extraction of only the top-level `"model"` field from raw JSON
+/// without allocating `messages`, `tools`, or multimodal payloads.
+pub fn extract_request_model(body: &[u8]) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    serde_json::from_slice::<ModelOnlyRequest>(body)
+        .ok()
+        .and_then(|r| r.model)
+}
+
+/// Extract canonical prefix hashes directly from an already-parsed [`serde_json::Value`]
+/// by borrowing `&str` and `&Value` slices in place (zero cloning of messages, prompts,
+/// tools, or base64 image payloads), producing bit-for-bit identical hashes to
+/// [`extract_request_prefix`].
+pub fn extract_request_prefix_from_value(val: &serde_json::Value) -> PrefixAnalysis {
+    let Some(obj) = val.as_object() else {
+        return PrefixAnalysis::default();
+    };
+    let model = obj.get("model").and_then(|v| v.as_str()).map(str::to_owned);
+    let reasoning_effort = obj
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            obj.get("reasoning").and_then(|r| match r {
+                serde_json::Value::String(s) => Some(s.as_str()),
+                serde_json::Value::Object(m) => m.get("effort").and_then(|v| v.as_str()),
+                _ => None,
+            })
+        });
+    let tools_hash = obj
+        .get("tools")
+        .filter(|v| !v.is_null())
+        .or_else(|| obj.get("functions").filter(|v| !v.is_null()))
+        .and_then(hash_canonical_json);
+    let core_params_hash = obj.get("core_parameters").and_then(hash_canonical_json);
+
+    let mut canonical = Vec::new();
+    let mut boundaries: Vec<(usize, bool, bool)> = Vec::new();
+    let mut image_count = 0u64;
+    let mut has_messages = false;
+
+    if let Some(instr) = obj.get("instructions").and_then(|v| v.as_str())
+        && !instr.is_empty()
+    {
+        push_bounded(&mut canonical, b"system:");
+        push_bounded(&mut canonical, instr.as_bytes());
+        push_bounded(&mut canonical, b"\n");
+        boundaries.push((canonical.len(), true, false));
+    }
+
+    if let Some(msgs) = obj.get("messages").and_then(|v| v.as_array()) {
+        has_messages = true;
+        for msg in msgs {
+            append_message_value(&mut canonical, &mut boundaries, &mut image_count, msg);
+        }
+    } else if let Some(input) = obj.get("input").filter(|v| !v.is_null()) {
+        match input {
+            serde_json::Value::String(s) => {
+                has_messages = true;
+                push_bounded(&mut canonical, b"user:");
+                push_bounded(&mut canonical, s.as_bytes());
+                push_bounded(&mut canonical, b"\n");
+                boundaries.push((canonical.len(), false, true));
+            }
+            serde_json::Value::Array(items) => {
+                has_messages = true;
+                for msg in items {
+                    append_message_value(&mut canonical, &mut boundaries, &mut image_count, msg);
+                }
+            }
+            _ => {}
+        }
+    } else if let Some(prompt) = obj.get("prompt").filter(|v| !v.is_null()) {
+        match prompt {
+            serde_json::Value::String(s) => push_bounded(&mut canonical, s.as_bytes()),
+            serde_json::Value::Array(elems) => {
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        push_bounded(&mut canonical, b"\n");
+                    }
+                    match e {
+                        serde_json::Value::String(s) => push_bounded(&mut canonical, s.as_bytes()),
+                        serde_json::Value::Number(n) => {
+                            if let Some(iv) = n.as_i64() {
+                                push_bounded(&mut canonical, iv.to_string().as_bytes());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    finalize_prefix_analysis(
+        model,
+        tools_hash.as_ref(),
+        reasoning_effort.unwrap_or(""),
+        core_params_hash.as_ref(),
+        &canonical,
+        &boundaries,
+        image_count,
+        has_messages,
+    )
+}
+
+fn extract_from_raw_request(req: RawRequest) -> PrefixAnalysis {
     let reasoning_effort = req.reasoning_effort.or(match req.reasoning {
         Some(RawReasoning::Str(s)) => Some(s),
         Some(RawReasoning::Obj { effort }) => effort,
@@ -403,6 +519,29 @@ pub fn extract_request_prefix(body: &[u8]) -> PrefixAnalysis {
         }
     }
 
+    finalize_prefix_analysis(
+        req.model,
+        tools_hash.as_ref(),
+        reasoning_effort.as_deref().unwrap_or(""),
+        core_params_hash.as_ref(),
+        &canonical,
+        &boundaries,
+        image_count,
+        has_messages,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_prefix_analysis(
+    model: Option<String>,
+    tools_hash: Option<&[u8; 16]>,
+    reasoning_effort: &str,
+    core_params_hash: Option<&[u8; 16]>,
+    canonical: &[u8],
+    boundaries: &[(usize, bool, bool)],
+    image_count: u64,
+    has_messages: bool,
+) -> PrefixAnalysis {
     let total_bytes = canonical.len();
     let estimated_tokens = (total_bytes as u64)
         .div_ceil(4)
@@ -411,7 +550,7 @@ pub fn extract_request_prefix(body: &[u8]) -> PrefixAnalysis {
 
     if total_bytes == 0 {
         return PrefixAnalysis {
-            model: req.model,
+            model,
             blocks: Vec::new(),
             anchors: Vec::new(),
             total_bytes: 0,
@@ -420,10 +559,10 @@ pub fn extract_request_prefix(body: &[u8]) -> PrefixAnalysis {
     }
 
     let ns_seed = compute_namespace_seed(
-        req.model.as_deref().unwrap_or(""),
-        tools_hash.as_ref(),
-        reasoning_effort.as_deref().unwrap_or(""),
-        core_params_hash.as_ref(),
+        model.as_deref().unwrap_or(""),
+        tools_hash,
+        reasoning_effort,
+        core_params_hash,
     );
 
     let (chunks, _) = canonical.as_chunks::<BLOCK_BYTES>();
@@ -459,7 +598,7 @@ pub fn extract_request_prefix(body: &[u8]) -> PrefixAnalysis {
 
     if has_messages && !boundaries.is_empty() {
         let mut sys_end = 0usize;
-        for &(end, is_sys, _) in &boundaries {
+        for &(end, is_sys, _) in boundaries {
             if is_sys {
                 sys_end = end;
             } else {
@@ -494,7 +633,7 @@ pub fn extract_request_prefix(body: &[u8]) -> PrefixAnalysis {
     anchors.sort_by_key(|&(_, len)| len);
 
     PrefixAnalysis {
-        model: req.model,
+        model,
         blocks,
         anchors,
         total_bytes,
@@ -610,6 +749,137 @@ fn append_content(buf: &mut Vec<u8>, image_count: &mut u64, content: RawContent)
                 }
             }
         }
+    }
+}
+
+fn append_message_value(
+    buf: &mut Vec<u8>,
+    boundaries: &mut Vec<(usize, bool, bool)>,
+    image_count: &mut u64,
+    msg: &serde_json::Value,
+) {
+    match msg {
+        serde_json::Value::String(s) => {
+            push_bounded(buf, s.as_bytes());
+            push_bounded(buf, b"\n");
+            boundaries.push((buf.len(), false, false));
+        }
+        serde_json::Value::Object(m) => {
+            let role_str = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            push_bounded(buf, role_str.as_bytes());
+            if let Some(n) = m
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                push_bounded(buf, b"(");
+                push_bounded(buf, n.as_bytes());
+                push_bounded(buf, b")");
+            }
+            push_bounded(buf, b":");
+            if let Some(c) = m
+                .get("content")
+                .filter(|v| !v.is_null())
+                .or_else(|| m.get("output").filter(|v| !v.is_null()))
+            {
+                append_content_value(buf, image_count, c);
+            } else if let Some(t) = m.get("text").and_then(|v| v.as_str()) {
+                push_bounded(buf, t.as_bytes());
+            }
+            if let Some(tc_hash) = m.get("tool_calls").and_then(hash_canonical_json) {
+                push_bounded(buf, b"[tc:");
+                push_bounded(buf, &encode_hex_16(&tc_hash));
+                push_bounded(buf, b"]");
+            }
+            if let Some(tcid) = m
+                .get("tool_call_id")
+                .and_then(|v| v.as_str())
+                .or_else(|| m.get("call_id").and_then(|v| v.as_str()))
+                .filter(|s| !s.is_empty())
+            {
+                push_bounded(buf, b"[tcid:");
+                push_bounded(buf, tcid.as_bytes());
+                push_bounded(buf, b"]");
+            }
+            push_bounded(buf, b"\n");
+            let is_sys = matches!(role_str, "system" | "developer");
+            let is_user = role_str == "user";
+            boundaries.push((buf.len(), is_sys, is_user));
+        }
+        _ => {}
+    }
+}
+
+fn append_content_value(buf: &mut Vec<u8>, image_count: &mut u64, content: &serde_json::Value) {
+    match content {
+        serde_json::Value::String(s) => push_bounded(buf, s.as_bytes()),
+        serde_json::Value::Array(parts) => {
+            for part in parts {
+                match part {
+                    serde_json::Value::String(s) => push_bounded(buf, s.as_bytes()),
+                    serde_json::Value::Object(pm) => {
+                        let k = pm.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        let text = pm.get("text").and_then(|v| v.as_str());
+                        let image_url = pm
+                            .get("image_url")
+                            .filter(|v| !v.is_null())
+                            .and_then(hash_image_url_value);
+                        let data = pm
+                            .get("data")
+                            .filter(|v| !v.is_null())
+                            .and_then(|v| v.as_str().map(|s| hash_slice_16(s.as_bytes())));
+                        if matches!(k, "text" | "input_text" | "output_text") {
+                            if let Some(t) = text {
+                                push_bounded(buf, t.as_bytes());
+                            }
+                        } else if matches!(k, "image_url" | "input_image") || image_url.is_some() {
+                            *image_count = image_count.saturating_add(1);
+                            let digest = image_url.or(data).unwrap_or_else(|| hash_slice_16(b""));
+                            push_bounded(buf, b"<img:");
+                            push_bounded(buf, &encode_hex_16(&digest));
+                            push_bounded(buf, b">");
+                        } else if let Some(t) = text {
+                            push_bounded(buf, t.as_bytes());
+                        } else {
+                            let tag = if k.is_empty() { "part" } else { k };
+                            let digest = data.unwrap_or_else(|| hash_slice_16(k.as_bytes()));
+                            push_bounded(buf, b"<");
+                            push_bounded(buf, tag.as_bytes());
+                            push_bounded(buf, b":");
+                            push_bounded(buf, &encode_hex_16(&digest));
+                            push_bounded(buf, b">");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn hash_image_url_value(val: &serde_json::Value) -> Option<[u8; 16]> {
+    match val {
+        serde_json::Value::String(s) => Some(hash_slice_16(s.as_bytes())),
+        serde_json::Value::Object(m) => {
+            let base = m
+                .get("url")
+                .and_then(|u| u.as_str())
+                .map(|s| hash_slice_16(s.as_bytes()))
+                .unwrap_or_else(|| hash_slice_16(b""));
+            if let Some(d) = m.get("detail").and_then(|v| v.as_str()) {
+                let mut h = blake3::Hasher::new();
+                h.update(&base);
+                h.update(&[0]);
+                h.update(d.as_bytes());
+                let mut out = [0u8; 16];
+                out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+                Some(out)
+            } else {
+                Some(base)
+            }
+        }
+        _ => None,
     }
 }
 
