@@ -827,6 +827,7 @@ pub struct TelemetrySnapshot {
     pub recent_host_cache_refusals: u64,
     pub completions_total: u64,
     pub scrape_completions_baseline: u64,
+    pub external_active_requests: u64,
     pub flare: FlareMetrics,
 }
 
@@ -836,8 +837,10 @@ pub struct AtomicTelemetry {
     consecutive_failures: AtomicU32,
     last_scrape_unix_ms: AtomicU64,
     max_concurrency: AtomicUsize,
+    dispatched_total: AtomicU64,
     completions_total: AtomicU64,
     scrape_completions_baseline: AtomicU64,
+    external_active_requests: AtomicU64,
     scraped: AtomicBool,
     active_requests: AtomicU64,
     pending_requests: AtomicU64,
@@ -878,8 +881,10 @@ impl AtomicTelemetry {
             consecutive_failures: AtomicU32::new(0),
             last_scrape_unix_ms: AtomicU64::new(0),
             max_concurrency: AtomicUsize::new(0),
+            dispatched_total: AtomicU64::new(0),
             completions_total: AtomicU64::new(0),
             scrape_completions_baseline: AtomicU64::new(0),
+            external_active_requests: AtomicU64::new(0),
             scraped: AtomicBool::new(false),
             active_requests: AtomicU64::new(0),
             pending_requests: AtomicU64::new(0),
@@ -923,6 +928,11 @@ impl AtomicTelemetry {
     #[inline]
     pub fn completions_total(&self) -> u64 {
         self.completions_total.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn record_router_dispatch(&self) -> u64 {
+        self.dispatched_total.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     #[inline]
@@ -998,6 +1008,13 @@ impl AtomicTelemetry {
         self.last_scrape_unix_ms
             .store(now_unix_ms(), Ordering::Release);
         self.consecutive_failures.store(0, Ordering::Release);
+        let inflight_at_scrape = self
+            .dispatched_total
+            .load(Ordering::Acquire)
+            .saturating_sub(scrape_completions_baseline);
+        let external_active = m.active_requests.saturating_sub(inflight_at_scrape);
+        self.external_active_requests
+            .store(external_active, Ordering::Release);
         // Publish baseline AFTER active/slot/http counters so Acquire/Release pairing
         // guarantees any reader observing the new baseline also observes the new counters.
         self.scrape_completions_baseline
@@ -1114,6 +1131,7 @@ impl AtomicTelemetry {
             recent_host_cache_refusals: self.recent_host_cache_refusals.load(Ordering::Acquire),
             completions_total,
             scrape_completions_baseline,
+            external_active_requests: self.external_active_requests.load(Ordering::Acquire),
             flare: FlareMetrics {
                 scraped: self.scraped.load(Ordering::Acquire),
                 active_requests: self.active_requests.load(Ordering::Acquire),

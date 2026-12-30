@@ -50,7 +50,7 @@ iris \
   --backend bulk-pair1=http://127.0.0.1:8062,weight=1 \
   --policy soft-pd \
   --max-prefix-imbalance 1 \
-  --alias unified-model=Model-Fast-Quant|Model-Bulk-Quant
+  --alias 'unified-model=Model-Fast-Quant|Model-Bulk-Quant'
 ```
 
 At concurrency `C=1..10`, requests stay on the `weight=5` fast pairs (`5+5+0+0`); at `C=11..12` overflow spills proportionally onto the `weight=1` pairs (`5+5+1+1`), with automatic per-backend model-ID rewriting and cross-tier failover.

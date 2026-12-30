@@ -1970,3 +1970,85 @@ fn model_alias_multi_target_and_wildcard_parsing_and_filtering() {
     l1.mark_completed();
     l2.mark_completed();
 }
+
+#[test]
+fn scheduler_external_load_baseline_balances_concurrent_burst_across_peers() {
+    let specs = vec![
+        parse_backend_spec("6k0=http://127.0.0.1:9001,weight=5", 0).unwrap(),
+        parse_backend_spec("6k1=http://127.0.0.1:9002,weight=5", 1).unwrap(),
+        parse_backend_spec("spark-a=http://127.0.0.1:9003,weight=1", 2).unwrap(),
+        parse_backend_spec("spark-b=http://127.0.0.1:9004,weight=1", 3).unwrap(),
+    ];
+    let router = Router::new(
+        specs,
+        RouterConfig {
+            policy: RoutingPolicy::SoftPd,
+            max_prefix_imbalance: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Both 6k pairs have 8 external active requests (with slight KV ratio difference on 6k0 vs 6k1);
+    // Sparks are idle. A 12-way burst must NOT pile onto 6k1 — it must balance cleanly across
+    // 6k0 & 6k1 while spilling overflow to spark-a & spark-b!
+    router.backends()[0].telemetry.set_max_concurrency(16);
+    router.backends()[1].telemetry.set_max_concurrency(16);
+    router.backends()[2].telemetry.set_max_concurrency(32);
+    router.backends()[3].telemetry.set_max_concurrency(32);
+
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics(&FlareMetrics {
+            scraped: true,
+            active_requests: 8,
+            free_request_slots: 8,
+            kv_cache_usage_ratio: 0.032,
+            ..Default::default()
+        });
+    router.backends()[1]
+        .telemetry
+        .update_flare_metrics(&FlareMetrics {
+            scraped: true,
+            active_requests: 8,
+            free_request_slots: 8,
+            kv_cache_usage_ratio: 0.022,
+            ..Default::default()
+        });
+    let idle_spark = FlareMetrics {
+        scraped: true,
+        active_requests: 0,
+        free_request_slots: 32,
+        kv_cache_usage_ratio: 0.0,
+        ..Default::default()
+    };
+    router.backends()[2]
+        .telemetry
+        .update_flare_metrics(&idle_spark);
+    router.backends()[3]
+        .telemetry
+        .update_flare_metrics(&idle_spark);
+
+    let mut leases = Vec::with_capacity(12);
+    let mut counts = [0usize; 4];
+    for i in 0..12 {
+        let req = extract_request_prefix(
+            &serde_json::to_vec(&serde_json::json!({
+                "model": "m",
+                "prompt": format!("External-load burst #{i}")
+            }))
+            .unwrap(),
+        );
+        let l = router.acquire(Some(req), 0).unwrap();
+        counts[l.backend_idx()] += 1;
+        leases.push(l);
+    }
+    assert_eq!(
+        counts,
+        [4, 4, 2, 2],
+        "with 8+8 external load on 6k pairs, 12-way burst must split 4+4+2+2 (total 12:12:2:2)"
+    );
+    for l in leases {
+        l.mark_completed();
+    }
+}

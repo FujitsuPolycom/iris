@@ -727,12 +727,8 @@ impl Router {
             let completed_since_scrape = snap
                 .completions_total
                 .saturating_sub(snap.scrape_completions_baseline);
-            let adjusted_flare_active = snap
-                .flare
-                .active_requests
-                .saturating_sub(completed_since_scrape);
             let effective_active = if snap.flare.scraped {
-                router_inflight.max(adjusted_flare_active)
+                router_inflight.saturating_add(snap.external_active_requests)
             } else {
                 router_inflight
             };
@@ -741,7 +737,12 @@ impl Router {
 
             let prefill_tokens = b.inflight_prefill_tokens();
             let is_prefill_busy = threshold > 0 && prefill_tokens >= threshold;
-            let is_saturated = is_backend_saturated(&snap, router_inflight, completed_since_scrape);
+            let is_saturated = is_backend_saturated(
+                &snap,
+                router_inflight,
+                effective_active,
+                completed_since_scrape,
+            );
             if !is_prefill_busy && !is_saturated {
                 any_non_prefill_busy = true;
             }
@@ -928,6 +929,7 @@ impl Router {
         let backend = &self.backends[backend_idx];
 
         backend.inflight_requests.fetch_add(1, Ordering::AcqRel);
+        backend.telemetry.record_router_dispatch();
         if prefill_tokens > 0 {
             backend
                 .inflight_prefill_tokens
@@ -1149,6 +1151,7 @@ impl Router {
 fn is_backend_saturated(
     snap: &TelemetrySnapshot,
     router_inflight: u64,
+    effective_active: u64,
     completed_since_scrape: u64,
 ) -> bool {
     if snap.flare.scraped {
@@ -1175,7 +1178,7 @@ fn is_backend_saturated(
             return true;
         }
     }
-    snap.max_concurrency > 0 && router_inflight >= snap.max_concurrency as u64
+    snap.max_concurrency > 0 && effective_active >= snap.max_concurrency as u64
 }
 
 fn escape_prom_label(s: &str) -> String {
