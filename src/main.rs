@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[cfg(feature = "tui")]
@@ -8,9 +9,15 @@ use clap::{Args, Subcommand};
 use clap::{CommandFactory, Parser};
 use tokio::net::TcpListener;
 
+use iris::config::{IrisFileConfig, ReloadFallbacks, load_admin_token_file};
 use iris::prefix::DEFAULT_PREFIX_LRU_ENTRIES;
-use iris::proxy::{DEFAULT_MAX_BODY_BYTES, ProxyConfig, ProxyState, serve};
+use iris::proxy::{
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_SHUTDOWN_TIMEOUT_MS, ProxyConfig, ProxyState, serve_with_admin,
+    validate_admin_bind,
+};
 use iris::router::{Router, RouterConfig, RoutingPolicy, parse_backend_spec, parse_model_alias};
+
+const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8050";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -24,11 +31,23 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// Listen address (host:port).
-    #[arg(long, default_value = "0.0.0.0:8050")]
-    listen: String,
+    /// Path to declarative JSON configuration file (supports live reload via SIGHUP / POST /admin/reload).
+    #[arg(long)]
+    config: Option<PathBuf>,
 
-    /// Upstream backend URL (`http://host:port` or `name=http://host:port[,weight=W]`). Repeatable.
+    /// Listen address (host:port; default: 0.0.0.0:8050).
+    #[arg(long)]
+    listen: Option<String>,
+
+    /// Optional dedicated admin listen address (host:port). Loopback requires no token; non-loopback requires IRIS_ADMIN_TOKEN or --admin-token-file.
+    #[arg(long)]
+    admin_listen: Option<String>,
+
+    /// Path to file containing the admin bearer token (overridden by IRIS_ADMIN_TOKEN env var). Also enables `/admin/*` on the main listener.
+    #[arg(long)]
+    admin_token_file: Option<PathBuf>,
+
+    /// Upstream backend URL (`http://host:port` or `name=http://host:port[,weight=W][,draining=true]`). Repeatable.
     #[arg(long = "backend")]
     backends: Vec<String>,
 
@@ -36,9 +55,9 @@ struct Cli {
     #[arg(long = "alias")]
     aliases: Vec<String>,
 
-    /// Routing policy.
-    #[arg(long, value_enum, default_value_t = RoutingPolicy::SoftPd)]
-    policy: RoutingPolicy,
+    /// Routing policy (default: soft-pd).
+    #[arg(long, value_enum)]
+    policy: Option<RoutingPolicy>,
 
     /// Enable shared Selene KV pool mode (scales down stickiness on busy/prefilling backends).
     #[arg(long, default_value_t = false)]
@@ -48,50 +67,54 @@ struct Cli {
     #[arg(long)]
     max_prefix_imbalance: Option<u64>,
 
-    /// Background Flare `/metrics` scrape interval in milliseconds (0 disables polling).
-    #[arg(long, default_value_t = 500)]
-    metrics_interval_ms: u64,
+    /// Background Flare `/metrics` scrape interval in milliseconds (0 disables polling; default: 500).
+    #[arg(long)]
+    metrics_interval_ms: Option<u64>,
 
-    /// Uncached prefill token threshold for Soft-PD prefill-isolation steering.
-    #[arg(long, default_value_t = 4096)]
-    prefill_busy_threshold: u64,
+    /// Uncached prefill token threshold for Soft-PD prefill-isolation steering (default: 4096).
+    #[arg(long)]
+    prefill_busy_threshold: Option<u64>,
 
-    /// Maximum chained prefix block hashes retained in the bounded LRU index.
-    #[arg(long, default_value_t = DEFAULT_PREFIX_LRU_ENTRIES)]
-    prefix_lru_entries: usize,
+    /// Maximum chained prefix block hashes retained in the bounded LRU index (default: 32768).
+    #[arg(long)]
+    prefix_lru_entries: Option<usize>,
 
-    /// Upstream TCP connect timeout in milliseconds.
-    #[arg(long, default_value_t = 5000)]
-    connect_timeout_ms: u64,
+    /// Upstream TCP connect timeout in milliseconds (default: 5000).
+    #[arg(long)]
+    connect_timeout_ms: Option<u64>,
+
+    /// Graceful shutdown drain timeout in milliseconds for in-flight SSE streams (0 exits immediately; default: 30000).
+    #[arg(long)]
+    shutdown_timeout_ms: Option<u64>,
 
     /// Maximum request body size in bytes for buffered inference endpoints (default: 256 MiB).
-    #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES)]
-    max_body_bytes: usize,
+    #[arg(long)]
+    max_body_bytes: Option<usize>,
 
-    /// Consecutive failed background health polls before marking a backend unhealthy.
-    #[arg(long, default_value_t = 3)]
-    unhealthy_threshold: u32,
+    /// Consecutive failed background health polls before marking a backend unhealthy (default: 3).
+    #[arg(long)]
+    unhealthy_threshold: Option<u32>,
 }
 
 #[cfg(feature = "tui")]
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Live colorful prism terminal dashboard for a running iris instance.
+    /// Live colorful prism terminal dashboard for one or more running iris instances.
     Top(TopArgs),
 }
 
 #[cfg(feature = "tui")]
 #[derive(Debug, Args)]
 struct TopArgs {
-    /// Target iris URL (`http://host:port`, `http://host:port/`, or `host:port`).
-    #[arg(default_value = iris::tui::DEFAULT_TOP_URL)]
-    url: String,
+    /// Target iris URL(s) (`http://host:port`, `host:port`, or `label=http://host:port`; default: http://127.0.0.1:8052).
+    #[arg(value_name = "URL")]
+    urls: Vec<String>,
 
     /// Refresh interval in milliseconds (clamped to 100..=10000).
     #[arg(long, default_value_t = iris::tui::DEFAULT_INTERVAL_MS)]
     interval_ms: u64,
 
-    /// Fetch one snapshot, render one frame to stdout, and exit.
+    /// Fetch one snapshot, render frame(s) to stdout, and exit.
     #[arg(long, default_value_t = false)]
     once: bool,
 
@@ -107,7 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "tui")]
     if let Some(Command::Top(top)) = cli.command {
         let cfg = iris::tui::TopConfig {
-            url: top.url,
+            urls: top.urls,
             interval_ms: top.interval_ms,
             once: top.once,
             no_color: top.no_color,
@@ -115,94 +138,316 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return iris::tui::run_top(cfg).await;
     }
 
-    if cli.backends.is_empty() {
+    let file_cfg = match cli.config.as_deref() {
+        Some(path) => Some(IrisFileConfig::load_from_path(path)?),
+        None => None,
+    };
+
+    let specs = if !cli.backends.is_empty() {
+        let mut out = Vec::with_capacity(cli.backends.len());
+        for (idx, raw) in cli.backends.iter().enumerate() {
+            out.push(parse_backend_spec(raw, idx)?);
+        }
+        out
+    } else if let Some(ref fc) = file_cfg {
+        fc.to_backend_specs()?
+    } else {
+        Vec::new()
+    };
+
+    if specs.is_empty() {
         let mut cmd = Cli::command();
         cmd.error(
             clap::error::ErrorKind::MissingRequiredArgument,
-            "the following required arguments were not provided:\n  --backend <BACKENDS>",
+            "the following required arguments were not provided:\n  --backend <BACKENDS> (or backends in --config)",
         )
         .exit();
     }
 
-    let mut specs = Vec::with_capacity(cli.backends.len());
-    for (idx, raw) in cli.backends.iter().enumerate() {
-        specs.push(parse_backend_spec(raw, idx)?);
-    }
+    let aliases = if !cli.aliases.is_empty() {
+        let mut out = Vec::with_capacity(cli.aliases.len());
+        for raw in &cli.aliases {
+            out.push(parse_model_alias(raw)?);
+        }
+        out
+    } else if let Some(ref fc) = file_cfg {
+        fc.to_model_aliases()?
+    } else {
+        Vec::new()
+    };
 
-    let mut aliases = Vec::with_capacity(cli.aliases.len());
-    for raw in &cli.aliases {
-        aliases.push(parse_model_alias(raw)?);
-    }
+    let listen_str = cli
+        .listen
+        .clone()
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.listen.clone()))
+        .unwrap_or_else(|| DEFAULT_LISTEN_ADDR.to_owned());
+    let admin_listen_str = cli
+        .admin_listen
+        .clone()
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.admin_listen.clone()));
 
-    let router_cfg = RouterConfig {
+    let env_token = std::env::var("IRIS_ADMIN_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let file_token_path = match (&file_cfg, cli.config.as_deref()) {
+        (Some(fc), Some(cfg_path)) => fc.resolve_admin_token_file(cfg_path),
+        _ => None,
+    };
+    let admin_token = if let Some(tok) = env_token {
+        Some(tok)
+    } else if let Some(path) = cli
+        .admin_token_file
+        .as_deref()
+        .or(file_token_path.as_deref())
+    {
+        Some(load_admin_token_file(path)?)
+    } else {
+        None
+    };
+
+    let cli_aliases_fallback = if !cli.aliases.is_empty() {
+        Some(aliases.clone())
+    } else {
+        None
+    };
+    let reload_fallbacks = ReloadFallbacks {
         policy: cli.policy,
         shared_selene: cli.shared_selene,
-        prefill_busy_threshold: cli.prefill_busy_threshold,
-        prefix_lru_entries: cli.prefix_lru_entries,
-        unhealthy_threshold: cli.unhealthy_threshold,
         max_prefix_imbalance: cli.max_prefix_imbalance,
+        prefill_busy_threshold: cli.prefill_busy_threshold,
+        unhealthy_threshold: cli.unhealthy_threshold,
+        aliases: cli_aliases_fallback,
+    };
+
+    let policy = cli
+        .policy
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.policy))
+        .unwrap_or(RoutingPolicy::SoftPd);
+    let shared_selene = cli.shared_selene
+        || file_cfg
+            .as_ref()
+            .and_then(|fc| fc.shared_selene)
+            .unwrap_or(false);
+    let max_prefix_imbalance = cli
+        .max_prefix_imbalance
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.max_prefix_imbalance));
+    let metrics_interval_ms = cli
+        .metrics_interval_ms
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.metrics_interval_ms))
+        .unwrap_or(500);
+    let prefill_busy_threshold = cli
+        .prefill_busy_threshold
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.prefill_busy_threshold))
+        .unwrap_or(4096);
+    let prefix_lru_entries = cli
+        .prefix_lru_entries
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.prefix_lru_entries))
+        .unwrap_or(DEFAULT_PREFIX_LRU_ENTRIES);
+    let connect_timeout_ms = cli
+        .connect_timeout_ms
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.connect_timeout_ms))
+        .unwrap_or(5000);
+    let shutdown_timeout_ms = cli
+        .shutdown_timeout_ms
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.shutdown_timeout_ms))
+        .unwrap_or(DEFAULT_SHUTDOWN_TIMEOUT_MS);
+    let max_body_bytes = cli
+        .max_body_bytes
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.max_body_bytes))
+        .unwrap_or(DEFAULT_MAX_BODY_BYTES);
+    let unhealthy_threshold = cli
+        .unhealthy_threshold
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.unhealthy_threshold))
+        .unwrap_or(3);
+
+    let router_cfg = RouterConfig {
+        policy,
+        shared_selene,
+        prefill_busy_threshold,
+        prefix_lru_entries,
+        unhealthy_threshold,
+        max_prefix_imbalance,
         aliases,
     };
     let router = Router::new(specs, router_cfg)?;
 
     let proxy_cfg = ProxyConfig {
-        connect_timeout: Duration::from_millis(cli.connect_timeout_ms),
-        max_body_bytes: cli.max_body_bytes,
-        metrics_interval: Duration::from_millis(cli.metrics_interval_ms),
+        connect_timeout: Duration::from_millis(connect_timeout_ms),
+        max_body_bytes,
+        metrics_interval: Duration::from_millis(metrics_interval_ms),
+        shutdown_timeout: Duration::from_millis(shutdown_timeout_ms),
+        admin_token,
+        config_path: cli.config.clone(),
+        reload_fallbacks,
     };
     let state = ProxyState::new(router, proxy_cfg);
 
-    let listen_addr: SocketAddr = cli
-        .listen
+    let listen_addr: SocketAddr = listen_str
         .parse()
-        .map_err(|e| format!("invalid --listen address '{}': {e}", cli.listen))?;
+        .map_err(|e| format!("invalid --listen address '{listen_str}': {e}"))?;
     let listener = TcpListener::bind(listen_addr).await?;
     let bound = listener.local_addr()?;
+
+    let admin_listener = if let Some(ref admin_str) = admin_listen_str {
+        let admin_addr: SocketAddr = admin_str
+            .parse()
+            .map_err(|e| format!("invalid --admin-listen address '{admin_str}': {e}"))?;
+        validate_admin_bind(admin_addr, state.config.admin_token.is_some())?;
+        Some(TcpListener::bind(admin_addr).await?)
+    } else {
+        None
+    };
 
     let backend_summary: Vec<String> = state
         .router
         .backends()
         .iter()
-        .map(|b| format!("{}={} (w={})", b.id, b.url, b.weight))
+        .map(|b| {
+            let drn = if b.is_draining() { ",draining" } else { "" };
+            format!("{}={} (w={}{drn})", b.id, b.url, b.weight())
+        })
         .collect();
+    let cfg_now = state.router.config();
+    let admin_info = match (&admin_listener, state.config.admin_token.is_some()) {
+        (Some(l), true) => format!(" admin=http://{} (token)", l.local_addr()?),
+        (Some(l), false) => format!(" admin=http://{} (loopback)", l.local_addr()?),
+        (None, true) => " admin=main (token)".to_owned(),
+        (None, false) => String::new(),
+    };
     eprintln!(
-        "iris listening on http://{bound} policy={} shared_selene={} max_prefix_imbalance={} prefill_busy_threshold={} lru={} aliases={} backends=[{}]",
-        cli.policy.as_str(),
-        cli.shared_selene,
-        state.router.config().effective_max_prefix_imbalance(),
-        cli.prefill_busy_threshold,
-        cli.prefix_lru_entries,
-        state.router.config().aliases.len(),
+        "iris listening on http://{bound}{admin_info} policy={} shared_selene={} max_prefix_imbalance={} prefill_busy_threshold={} lru={} aliases={} shutdown_timeout_ms={} backends=[{}]",
+        cfg_now.policy.as_str(),
+        cfg_now.shared_selene,
+        cfg_now.effective_max_prefix_imbalance(),
+        cfg_now.prefill_busy_threshold,
+        cfg_now.prefix_lru_entries,
+        cfg_now.aliases.len(),
+        shutdown_timeout_ms,
         backend_summary.join(", "),
     );
 
-    serve(listener, state, shutdown_signal()).await?;
+    #[cfg(unix)]
+    let sighup_handle = if state.config.config_path.is_some() {
+        let reload_state = std::sync::Arc::clone(&state);
+        Some(tokio::spawn(async move {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            {
+                while sig.recv().await.is_some() {
+                    match reload_state.reload_config_from_disk().await {
+                        Ok(summary) => eprintln!(
+                            "iris SIGHUP reloaded config: policy={} shared_selene={} max_prefix_imbalance={} aliases={} backends={}",
+                            summary.policy.as_str(),
+                            summary.shared_selene,
+                            summary.max_prefix_imbalance,
+                            summary.aliases_count,
+                            summary.backends_updated,
+                        ),
+                        Err(err) => {
+                            eprintln!(
+                                "iris SIGHUP reload rejected (keeping previous config): {err}"
+                            )
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let (graceful_rx, force_rx) = spawn_shutdown_signals(shutdown_timeout_ms);
+    let serve_result = serve_with_admin(
+        listener,
+        admin_listener,
+        state,
+        async move {
+            let _ = graceful_rx.await;
+        },
+        async move {
+            let _ = force_rx.await;
+        },
+    )
+    .await;
+
+    #[cfg(unix)]
+    if let Some(h) = sighup_handle {
+        h.abort();
+    }
+
+    serve_result?;
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+fn spawn_shutdown_signals(
+    shutdown_timeout_ms: u64,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel();
+    let (force_tx, force_rx) = tokio::sync::oneshot::channel();
 
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    tokio::spawn(async move {
+        #[cfg(unix)]
         {
-            sig.recv().await;
-        } else {
-            std::future::pending::<()>().await;
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            let mut sigint =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+
+            let wait_unix =
+                async |sigint: &mut Option<tokio::signal::unix::Signal>,
+                       sigterm: &mut Option<tokio::signal::unix::Signal>| {
+                    let int_fut = async {
+                        if let Some(sig) = sigint.as_mut() {
+                            sig.recv().await;
+                        } else {
+                            let _ = tokio::signal::ctrl_c().await;
+                        }
+                    };
+                    let term_fut = async {
+                        if let Some(sig) = sigterm.as_mut() {
+                            sig.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    tokio::select! {
+                        _ = int_fut => {}
+                        _ = term_fut => {}
+                    }
+                };
+
+            wait_unix(&mut sigint, &mut sigterm).await;
+            eprintln!(
+                "iris shutting down: stopped accepting new connections, draining active streams (timeout={}ms)...",
+                shutdown_timeout_ms
+            );
+            let _ = graceful_tx.send(());
+
+            wait_unix(&mut sigint, &mut sigterm).await;
+            eprintln!("iris received second shutdown signal; forcing immediate exit");
+            let _ = force_tx.send(());
         }
-    };
 
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            eprintln!(
+                "iris shutting down: stopped accepting new connections, draining active streams (timeout={}ms)...",
+                shutdown_timeout_ms
+            );
+            let _ = graceful_tx.send(());
 
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
-    }
+            let _ = tokio::signal::ctrl_c().await;
+            eprintln!("iris received second shutdown signal; forcing immediate exit");
+            let _ = force_tx.send(());
+        }
+    });
+
+    (graceful_rx, force_rx)
 }
 
 #[cfg(test)]
@@ -215,10 +460,14 @@ mod tests {
             "iris",
             "--listen",
             "0.0.0.0:8052",
+            "--admin-listen",
+            "127.0.0.1:9052",
+            "--shutdown-timeout-ms",
+            "15000",
             "--backend",
             "pair0=http://127.0.0.1:8053,weight=5",
             "--backend",
-            "pair1=http://127.0.0.1:8054,weight=1",
+            "pair1=http://127.0.0.1:8054,weight=1,draining=true",
             "--policy",
             "soft-pd",
             "--shared-selene",
@@ -229,19 +478,29 @@ mod tests {
 
         #[cfg(feature = "tui")]
         assert!(cli.command.is_none());
-        assert_eq!(cli.listen, "0.0.0.0:8052");
+        assert_eq!(cli.listen.as_deref(), Some("0.0.0.0:8052"));
+        assert_eq!(cli.admin_listen.as_deref(), Some("127.0.0.1:9052"));
+        assert_eq!(cli.shutdown_timeout_ms, Some(15_000));
         assert_eq!(cli.backends.len(), 2);
         assert!(cli.shared_selene);
         assert_eq!(cli.aliases, vec!["fast=Model-A|Model-B"]);
     }
 
+    #[test]
+    fn cli_parses_config_flag_without_backends() {
+        let cli = Cli::try_parse_from(["iris", "--config", "iris.json"])
+            .expect("--config CLI should parse");
+        assert_eq!(cli.config, Some(PathBuf::from("iris.json")));
+        assert!(cli.backends.is_empty());
+    }
+
     #[cfg(feature = "tui")]
     #[test]
-    fn cli_parses_top_subcommand_defaults_and_flags() {
+    fn cli_parses_top_subcommand_defaults_flags_and_multi_urls() {
         let defaults = Cli::try_parse_from(["iris", "top"]).expect("iris top should parse");
         match defaults.command {
             Some(Command::Top(top)) => {
-                assert_eq!(top.url, iris::tui::DEFAULT_TOP_URL);
+                assert!(top.urls.is_empty());
                 assert_eq!(top.interval_ms, iris::tui::DEFAULT_INTERVAL_MS);
                 assert!(!top.once);
                 assert!(!top.no_color);
@@ -253,15 +512,19 @@ mod tests {
             "iris",
             "top",
             "http://192.0.2.10:8055",
+            "spark=192.0.2.20:8050",
             "--interval-ms",
             "100",
             "--once",
             "--no-color",
         ])
-        .expect("iris top with flags should parse");
+        .expect("iris top with multi-URLs and flags should parse");
         match explicit.command {
             Some(Command::Top(top)) => {
-                assert_eq!(top.url, "http://192.0.2.10:8055");
+                assert_eq!(
+                    top.urls,
+                    vec!["http://192.0.2.10:8055", "spark=192.0.2.20:8050"]
+                );
                 assert_eq!(top.interval_ms, 100);
                 assert!(top.once);
                 assert!(top.no_color);
@@ -269,16 +532,8 @@ mod tests {
             None => panic!("expected Top subcommand"),
         }
 
-        let bare_host = Cli::try_parse_from(["iris", "top", "192.0.2.10:8055"])
-            .expect("iris top bare host:port should parse");
-        match bare_host.command {
-            Some(Command::Top(top)) => {
-                assert_eq!(
-                    iris::tui::normalize_target_url(&top.url).unwrap(),
-                    "http://192.0.2.10:8055"
-                );
-            }
-            None => panic!("expected Top subcommand"),
-        }
+        let spec = iris::tui::parse_target_spec("spark=192.0.2.20:8050").unwrap();
+        assert_eq!(spec.label, "spark");
+        assert_eq!(spec.url, "http://192.0.2.20:8050");
     }
 }

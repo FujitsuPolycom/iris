@@ -10,11 +10,14 @@ use tokio::net::TcpListener;
 
 use iris::metrics::{FlareMetrics, HealthState};
 use iris::proxy::{ProxyConfig, ProxyState, serve};
-use iris::router::{Router, RouterConfig, RoutingPolicy, parse_backend_spec, parse_model_alias};
+use iris::router::{
+    Router, RouterConfig, RoutingPolicy, TtftSummary, parse_backend_spec, parse_model_alias,
+};
 use iris::tui::{
-    AliasStatus, BackendStatus, HISTORY_LEN, MetricHistory, SortMode, StatusSnapshot, TopApp,
-    build_http_client, clamp_interval_ms, draw, fetch_status, format_tok_rate, format_tokens,
-    format_uptime, format_weight, normalize_target_url, render_once_frame, render_sparkline,
+    AliasStatus, BackendStatus, HISTORY_LEN, MetricHistory, SortMode, StatusSnapshot, TargetSpec,
+    TopApp, build_http_client, clamp_interval_ms, draw, fetch_status, format_latency_ms,
+    format_tok_rate, format_tokens, format_uptime, format_weight, normalize_target_url,
+    parse_target_spec, render_once_frame, render_sparkline,
 };
 
 fn key_press(code: KeyCode) -> KeyEvent {
@@ -150,6 +153,7 @@ fn sample_idle_4_backend_snapshot() -> StatusSnapshot {
                 ..BackendStatus::default()
             },
         ],
+        ..StatusSnapshot::default()
     }
 }
 
@@ -491,4 +495,143 @@ async fn fetch_status_roundtrips_against_live_local_iris_server() {
 
     let _ = tx.send(());
     let _ = srv.await;
+}
+
+#[test]
+fn v04_target_specs_latency_formatting_draining_ttft_and_multi_url_tabs() {
+    let labeled = parse_target_spec("funnel=192.0.2.10:8055").unwrap();
+    assert_eq!(labeled.label, "funnel");
+    assert_eq!(labeled.url, "http://192.0.2.10:8055");
+
+    let bare = parse_target_spec("http://192.0.2.20:8050/").unwrap();
+    assert_eq!(bare.label, "192.0.2.20:8050");
+    assert_eq!(bare.url, "http://192.0.2.20:8050");
+    assert!(parse_target_spec("=http://192.0.2.10:8055").is_err());
+
+    assert_eq!(format_latency_ms(0.0), "—");
+    assert_eq!(format_latency_ms(42.5), "42.5ms");
+    assert_eq!(format_latency_ms(320.0), "320ms");
+    assert_eq!(format_latency_ms(1_450.0), "1.45s");
+    assert_eq!(format_latency_ms(12_300.0), "12.3s");
+
+    // Deserializing v0.4.0 `/status` JSON prefers instant decode_tok_per_sec over 1m avg.
+    let v04 = r#"{
+        "status": "ok",
+        "uptime_s": 500.0,
+        "policy": "soft-pd",
+        "healthy_backends": 1,
+        "draining_backends": 1,
+        "total_backends": 2,
+        "total_decode_tok_per_sec": 412.5,
+        "total_prefill_tok_per_sec": 9200.0,
+        "ttft": {
+            "count": 40,
+            "window_samples": 40,
+            "p50_ms": 42.5,
+            "p95_ms": 180.0,
+            "avg_ms": 65.2
+        },
+        "backends": [
+            {
+                "id": "fast-0",
+                "url": "http://192.0.2.10:8053",
+                "weight": 5.0,
+                "health": "healthy",
+                "draining": false,
+                "decode_tok_per_sec": 412.5,
+                "prefill_tok_per_sec": 9200.0,
+                "telemetry": { "scraped": true, "generated_tokens_last_minute": 60 }
+            },
+            {
+                "id": "fast-1",
+                "url": "http://192.0.2.10:8054",
+                "weight": 5.0,
+                "health": "healthy",
+                "draining": true,
+                "decode_tok_per_sec": 0.0,
+                "prefill_tok_per_sec": 0.0,
+                "telemetry": { "scraped": true, "generated_tokens_last_minute": 600 }
+            }
+        ]
+    }"#;
+    let snap_a: StatusSnapshot = serde_json::from_str(v04).expect("v0.4.0 JSON must parse");
+    assert!((snap_a.total_tok_per_sec() - 412.5).abs() < 1e-6);
+    assert!((snap_a.total_prefill_tok_per_sec() - 9200.0).abs() < 1e-6);
+    assert_eq!(snap_a.effective_draining_backends(), 1);
+    assert!(snap_a.backends[1].draining);
+
+    let mut snap_b = sample_idle_4_backend_snapshot();
+    snap_b.ttft = Some(TtftSummary {
+        count: 10,
+        window_samples: 10,
+        p50_ms: 85.0,
+        p95_ms: 420.0,
+        avg_ms: 110.0,
+    });
+
+    // Multi-URL app preserves independent history per target across Tab / BackTab / 1-9 switches.
+    let mut app = TopApp::new_multi(
+        vec![
+            TargetSpec {
+                label: "funnel".to_owned(),
+                url: "http://192.0.2.10:8055".to_owned(),
+            },
+            TargetSpec {
+                label: "spark".to_owned(),
+                url: "http://192.0.2.20:8050".to_owned(),
+            },
+        ],
+        250,
+        true,
+    );
+    app.apply_snapshot_for(0, snap_a.clone());
+    app.apply_snapshot_for(0, snap_a);
+    app.apply_snapshot_for(1, snap_b);
+
+    assert_eq!(app.active_target, 0);
+    assert_eq!(app.history.len(), 2);
+
+    let frame0 = render_once_frame(&app, 128, 34);
+    assert!(frame0.contains("Clusters:"));
+    assert!(frame0.contains("1:funnel"));
+    assert!(frame0.contains("2:spark"));
+    assert!(frame0.contains("DRAIN"));
+    assert!(frame0.contains("drn 1"));
+    assert!(frame0.contains("42.5ms"));
+    assert!(frame0.contains("180ms"));
+    assert!(frame0.contains("412.5 tok/s"));
+
+    // Tab switches to target 1 with its own 1-sample history!
+    assert!(!app.handle_key(key_press(KeyCode::Tab)));
+    assert_eq!(app.active_target, 1);
+    assert_eq!(app.history.len(), 1);
+    assert_eq!(app.target_url, "http://192.0.2.20:8050");
+    let frame1 = render_once_frame(&app, 128, 34);
+    assert!(frame1.contains("85.0ms"));
+    assert!(frame1.contains("fast-pair0"));
+
+    // BackTab and numeric key '1'/'2' switch cleanly without losing target 0's 2-sample history.
+    assert!(!app.handle_key(key_press(KeyCode::BackTab)));
+    assert_eq!(app.active_target, 0);
+    assert_eq!(app.history.len(), 2);
+    assert!(!app.handle_key(key_press(KeyCode::Char('2'))));
+    assert_eq!(app.active_target, 1);
+    assert!(!app.handle_key(key_press(KeyCode::Char('1'))));
+    assert_eq!(app.active_target, 0);
+
+    // Narrow 80x24 terminal must keep multi-URL tabs, TTFT p50/p95, and draining visible without clipping!
+    let narrow = render_once_frame(&app, 80, 24);
+    assert!(narrow.contains("1:funnel"), "missing tab at 80x24");
+    assert!(narrow.contains("[Tab/1-9]"), "missing Tab hint at 80x24");
+    assert!(narrow.contains("drn 1"), "missing drain count at 80x24");
+    assert!(narrow.contains("42.5ms"), "missing TTFT p50 at 80x24");
+    assert!(narrow.contains("180ms"), "missing TTFT p95 at 80x24");
+
+    // In --once mode, a disconnected cluster frame omits interactive quit prose.
+    let mut once_err = TopApp::new("http://192.0.2.99:8055".to_owned(), 250, true);
+    once_err.once_mode = true;
+    once_err.apply_error("connection refused".to_owned());
+    let err_frame = render_once_frame(&once_err, 100, 24);
+    assert!(err_frame.contains("connection refused"));
+    assert!(!err_frame.contains("Press q / Esc / Ctrl-C"));
 }

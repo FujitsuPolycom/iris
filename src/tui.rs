@@ -25,6 +25,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, 
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::{FlareMetrics, HealthState, HttpClient};
+use crate::router::TtftSummary;
 
 pub const DEFAULT_TOP_URL: &str = "http://127.0.0.1:8052";
 pub const DEFAULT_INTERVAL_MS: u64 = 250;
@@ -36,13 +37,51 @@ pub const HISTORY_LEN: usize = 60;
 const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const INTERVAL_STEPS_MS: [u64; 7] = [100, 150, 250, 500, 1_000, 2_000, 5_000];
 
+/// Parsed target router specification (`url` or `label=url`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetSpec {
+    pub label: String,
+    pub url: String,
+}
+
 /// Configuration for `iris top`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopConfig {
-    pub url: String,
+    pub urls: Vec<String>,
     pub interval_ms: u64,
     pub once: bool,
     pub no_color: bool,
+}
+
+/// Parse an `iris top` target (`http://host:port`, `host:port`, or `label=http://host:port`).
+pub fn parse_target_spec(raw: &str) -> Result<TargetSpec, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("target URL cannot be empty".to_owned());
+    }
+    let (explicit_label, url_raw) = if let Some((lhs, rhs)) = trimmed.split_once('=') {
+        if !lhs.contains("://") && !lhs.contains('/') {
+            let label = lhs.trim();
+            if label.is_empty() {
+                return Err(format!("empty target label in '{raw}'"));
+            }
+            (Some(label.to_owned()), rhs.trim())
+        } else {
+            (None, trimmed)
+        }
+    } else {
+        (None, trimmed)
+    };
+    let url = normalize_target_url(url_raw)?;
+    let label = match explicit_label {
+        Some(l) => l,
+        None => url
+            .parse::<http::Uri>()
+            .ok()
+            .and_then(|u| u.authority().map(|a| a.as_str().to_owned()))
+            .unwrap_or_else(|| url.clone()),
+    };
+    Ok(TargetSpec { label, url })
 }
 
 /// Normalize a user-supplied router URL (`http://host:port`, `http://host:port/`, or `host:port`).
@@ -72,11 +111,19 @@ pub fn normalize_target_url(raw: &str) -> Result<String, String> {
             cleaned = prefix.trim_end_matches('/').to_owned();
         }
     }
+    if !cleaned.starts_with("http://") {
+        return Err(format!(
+            "invalid target URL '{raw}': missing host (expected `http://host:port`)"
+        ));
+    }
 
     let uri: http::Uri = cleaned
         .parse()
         .map_err(|e| format!("invalid target URL '{raw}': {e}"))?;
-    if uri.authority().is_none() || uri.host().unwrap_or("").is_empty() {
+    if uri.scheme_str() != Some("http")
+        || uri.authority().is_none()
+        || uri.host().unwrap_or("").is_empty()
+    {
         return Err(format!(
             "invalid target URL '{raw}': missing host (expected `http://host:port`)"
         ));
@@ -98,7 +145,7 @@ fn default_weight() -> f64 {
     1.0
 }
 
-/// Deserialized snapshot of `GET /status` (compatible with both `v0.1.0` and `v0.2.0+`).
+/// Deserialized snapshot of `GET /status` (compatible with `v0.1.0` through `v0.4.0+`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StatusSnapshot {
@@ -109,15 +156,19 @@ pub struct StatusSnapshot {
     pub max_prefix_imbalance: u64,
     pub prefill_busy_threshold: u64,
     pub healthy_backends: usize,
+    pub draining_backends: usize,
     pub total_backends: usize,
     pub prefix_lru_entries: usize,
     pub prefix_lru_capacity: usize,
     pub total_inflight_requests: usize,
     pub total_inflight_prefill_tokens: u64,
+    pub total_decode_tok_per_sec: Option<f64>,
+    pub total_prefill_tok_per_sec: Option<f64>,
     pub total_routed: u64,
     pub total_prefix_hits: u64,
     pub prefix_hit_rate: f64,
     pub total_soft_pd_steers: u64,
+    pub ttft: Option<TtftSummary>,
     pub aliases: Vec<AliasStatus>,
     pub backends: Vec<BackendStatus>,
 }
@@ -153,8 +204,11 @@ pub struct BackendStatus {
     #[serde(default = "default_weight")]
     pub weight: f64,
     pub health: HealthState,
+    pub draining: bool,
     pub inflight_requests: usize,
     pub inflight_prefill_tokens: u64,
+    pub decode_tok_per_sec: Option<f64>,
+    pub prefill_tok_per_sec: Option<f64>,
     pub routed_total: u64,
     pub prefix_hits_total: u64,
     pub soft_pd_steers_total: u64,
@@ -175,8 +229,11 @@ impl Default for BackendStatus {
             url: String::new(),
             weight: 1.0,
             health: HealthState::Unhealthy,
+            draining: false,
             inflight_requests: 0,
             inflight_prefill_tokens: 0,
+            decode_tok_per_sec: None,
+            prefill_tok_per_sec: None,
             routed_total: 0,
             prefix_hits_total: 0,
             soft_pd_steers_total: 0,
@@ -215,7 +272,20 @@ impl BackendStatus {
     }
 
     pub fn tok_per_sec(&self) -> f64 {
-        self.telemetry.generated_tokens_last_minute as f64 / 60.0
+        if let Some(inst) = self.decode_tok_per_sec
+            && inst.is_finite()
+            && inst >= 0.0
+        {
+            inst
+        } else {
+            self.telemetry.generated_tokens_last_minute as f64 / 60.0
+        }
+    }
+
+    pub fn prefill_tok_per_sec(&self) -> f64 {
+        self.prefill_tok_per_sec
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0)
     }
 
     pub fn active_kv_tokens(&self) -> u64 {
@@ -255,7 +325,33 @@ impl BackendStatus {
 
 impl StatusSnapshot {
     pub fn total_tok_per_sec(&self) -> f64 {
-        self.backends.iter().map(BackendStatus::tok_per_sec).sum()
+        if let Some(total) = self.total_decode_tok_per_sec
+            && total.is_finite()
+            && total >= 0.0
+        {
+            total
+        } else {
+            self.backends.iter().map(BackendStatus::tok_per_sec).sum()
+        }
+    }
+
+    pub fn total_prefill_tok_per_sec(&self) -> f64 {
+        if let Some(total) = self.total_prefill_tok_per_sec
+            && total.is_finite()
+            && total >= 0.0
+        {
+            total
+        } else {
+            self.backends
+                .iter()
+                .map(BackendStatus::prefill_tok_per_sec)
+                .sum()
+        }
+    }
+
+    pub fn effective_draining_backends(&self) -> usize {
+        self.draining_backends
+            .max(self.backends.iter().filter(|b| b.draining).count())
     }
 
     pub fn total_generated_last_minute(&self) -> u64 {
@@ -425,6 +521,21 @@ pub fn format_tok_rate(rate: f64) -> String {
     }
 }
 
+/// Format latency in milliseconds cleanly (`42.5ms`, `320ms`, `1.45s`).
+pub fn format_latency_ms(ms: f64) -> String {
+    if !ms.is_finite() || ms <= 0.0 {
+        "—".to_owned()
+    } else if ms >= 10_000.0 {
+        format!("{:.1}s", ms / 1_000.0)
+    } else if ms >= 1_000.0 {
+        format!("{:.2}s", ms / 1_000.0)
+    } else if ms >= 100.0 {
+        format!("{ms:.0}ms")
+    } else {
+        format!("{ms:.1}ms")
+    }
+}
+
 /// Format router uptime in compact human form.
 pub fn format_uptime(secs: f64) -> String {
     let total = if secs.is_finite() && secs >= 0.0 {
@@ -509,15 +620,11 @@ impl SortMode {
     }
 }
 
-/// Live dashboard application state.
+/// Per-cluster state retained across tab switches in multi-URL `iris top`.
 #[derive(Debug, Clone)]
-pub struct TopApp {
-    pub target_url: String,
-    pub interval_ms: u64,
-    pub no_color: bool,
-    pub paused: bool,
-    pub compact_mode: bool,
-    pub sort_mode: SortMode,
+pub struct TargetState {
+    pub label: String,
+    pub url: String,
     pub snapshot: Option<StatusSnapshot>,
     pub connected: bool,
     pub last_error: Option<String>,
@@ -525,15 +632,11 @@ pub struct TopApp {
     pub history: MetricHistory,
 }
 
-impl TopApp {
-    pub fn new(target_url: String, interval_ms: u64, no_color: bool) -> Self {
+impl TargetState {
+    pub fn new(spec: TargetSpec) -> Self {
         Self {
-            target_url,
-            interval_ms: clamp_interval_ms(interval_ms),
-            no_color,
-            paused: false,
-            compact_mode: false,
-            sort_mode: SortMode::Config,
+            label: spec.label,
+            url: spec.url,
             snapshot: None,
             connected: false,
             last_error: None,
@@ -553,6 +656,129 @@ impl TopApp {
     pub fn apply_error(&mut self, err: String) {
         self.connected = false;
         self.last_error = Some(err);
+    }
+}
+
+/// Live dashboard application state (supports single or multi-URL cluster switching).
+#[derive(Debug, Clone)]
+pub struct TopApp {
+    pub target_url: String,
+    pub interval_ms: u64,
+    pub no_color: bool,
+    pub paused: bool,
+    pub compact_mode: bool,
+    pub sort_mode: SortMode,
+    pub snapshot: Option<StatusSnapshot>,
+    pub connected: bool,
+    pub last_error: Option<String>,
+    pub poll_count: u64,
+    pub history: MetricHistory,
+    pub targets: Vec<TargetState>,
+    pub active_target: usize,
+    pub once_mode: bool,
+}
+
+impl TopApp {
+    pub fn new(target_url: String, interval_ms: u64, no_color: bool) -> Self {
+        let label = target_url
+            .parse::<http::Uri>()
+            .ok()
+            .and_then(|u| u.authority().map(|a| a.as_str().to_owned()))
+            .unwrap_or_else(|| target_url.clone());
+        Self::new_multi(
+            vec![TargetSpec {
+                label,
+                url: target_url,
+            }],
+            interval_ms,
+            no_color,
+        )
+    }
+
+    pub fn new_multi(specs: Vec<TargetSpec>, interval_ms: u64, no_color: bool) -> Self {
+        let targets: Vec<TargetState> = if specs.is_empty() {
+            vec![TargetState::new(TargetSpec {
+                label: "127.0.0.1:8052".to_owned(),
+                url: DEFAULT_TOP_URL.to_owned(),
+            })]
+        } else {
+            specs.into_iter().map(TargetState::new).collect()
+        };
+        let target_url = targets[0].url.clone();
+        Self {
+            target_url,
+            interval_ms: clamp_interval_ms(interval_ms),
+            no_color,
+            paused: false,
+            compact_mode: false,
+            sort_mode: SortMode::Config,
+            snapshot: None,
+            connected: false,
+            last_error: None,
+            poll_count: 0,
+            history: MetricHistory::default(),
+            targets,
+            active_target: 0,
+            once_mode: false,
+        }
+    }
+
+    fn load_active_from_slot(&mut self) {
+        if let Some(slot) = self.targets.get(self.active_target) {
+            self.target_url = slot.url.clone();
+            self.snapshot = slot.snapshot.clone();
+            self.connected = slot.connected;
+            self.last_error = slot.last_error.clone();
+            self.poll_count = slot.poll_count;
+            self.history = slot.history.clone();
+        }
+    }
+
+    pub fn apply_snapshot(&mut self, snap: StatusSnapshot) {
+        self.apply_snapshot_for(self.active_target, snap);
+    }
+
+    pub fn apply_snapshot_for(&mut self, idx: usize, snap: StatusSnapshot) {
+        if let Some(slot) = self.targets.get_mut(idx) {
+            slot.apply_snapshot(snap);
+            if idx == self.active_target {
+                self.load_active_from_slot();
+            }
+        }
+    }
+
+    pub fn apply_error(&mut self, err: String) {
+        self.apply_error_for(self.active_target, err);
+    }
+
+    pub fn apply_error_for(&mut self, idx: usize, err: String) {
+        if let Some(slot) = self.targets.get_mut(idx) {
+            slot.apply_error(err);
+            if idx == self.active_target {
+                self.load_active_from_slot();
+            }
+        }
+    }
+
+    pub fn select_target(&mut self, idx: usize) {
+        if idx < self.targets.len() && idx != self.active_target {
+            self.active_target = idx;
+            self.load_active_from_slot();
+        }
+    }
+
+    pub fn next_target(&mut self) {
+        if self.targets.len() > 1 {
+            let next = (self.active_target + 1) % self.targets.len();
+            self.select_target(next);
+        }
+    }
+
+    pub fn prev_target(&mut self) {
+        if self.targets.len() > 1 {
+            let prev = (self.active_target + self.targets.len() - 1) % self.targets.len();
+            self.select_target(prev);
+        }
     }
 
     pub fn step_faster(&mut self) {
@@ -587,14 +813,27 @@ impl TopApp {
         }
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => return true,
+            KeyCode::Tab | KeyCode::Char(']') => {
+                self.next_target();
+            }
+            KeyCode::BackTab | KeyCode::Char('[') => {
+                self.prev_target();
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = (c as usize) - ('1' as usize);
+                self.select_target(idx);
+            }
             KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char(' ') => {
                 self.paused = !self.paused;
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
-                self.history.reset();
-                if let Some(ref snap) = self.snapshot {
-                    self.history.push_snapshot(snap);
+                if let Some(slot) = self.targets.get_mut(self.active_target) {
+                    slot.history.reset();
+                    if let Some(ref snap) = slot.snapshot {
+                        slot.history.push_snapshot(snap);
+                    }
                 }
+                self.load_active_from_slot();
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 self.step_faster();
@@ -757,9 +996,10 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, app: &TopApp) {
 
     let pal = Palette::new(app.no_color);
 
+    let header_height: u16 = if app.targets.len() > 1 { 4 } else { 3 };
     let root = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(5)])
+        .constraints([Constraint::Length(header_height), Constraint::Min(5)])
         .split(area);
 
     render_header(frame, root[0], app, &pal);
@@ -796,13 +1036,24 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, app: &TopApp) {
 }
 
 fn render_header(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: &Palette) {
+    let multi = app.targets.len() > 1;
+    let constraints: Vec<Constraint> = if multi {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ]
+    } else {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ]
+    };
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
+        .constraints(constraints)
         .split(area);
 
     // Line 1: Prismatic `✦ IRIS` logo, URL, policy/selene pills, uptime, live status badge.
@@ -881,22 +1132,94 @@ fn render_header(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: 
         line1_cols[1],
     );
 
-    // Line 2: Compact hotkey legend + view/sort pills.
+    // Optional multi-cluster tab bar when polling >1 iris URL.
+    let (keys_row, rule_row) = if multi {
+        let mut tab_spans: Vec<Span<'static>> = vec![Span::styled(" Clusters: ", pal.dim_style())];
+        for (i, t) in app.targets.iter().enumerate() {
+            let (dot, dot_color, summary) = if !t.connected {
+                let tag = if t.last_error.is_some() { "err" } else { "…" };
+                ("●", pal.rose, tag.to_owned())
+            } else if let Some(ref s) = t.snapshot {
+                let drn = s.effective_draining_backends();
+                let color = if s.healthy_backends == 0 {
+                    pal.rose
+                } else if drn > 0 || s.healthy_backends < s.total_backends {
+                    pal.amber
+                } else {
+                    pal.emerald
+                };
+                let glyph = if drn > 0 { "◌" } else { "●" };
+                (
+                    glyph,
+                    color,
+                    format!("{}/{}", s.healthy_backends, s.total_backends),
+                )
+            } else {
+                ("●", pal.dim, "…".to_owned())
+            };
+            let label = truncate_chars(&t.label, 18);
+            if i == app.active_target {
+                let pill_text = format!("{}:{} {}", i + 1, label, summary);
+                tab_spans.push(pal.pill(pill_text, pal.cyan));
+            } else {
+                tab_spans.push(Span::styled(
+                    format!(" {}:{}", i + 1, label),
+                    pal.dim_style(),
+                ));
+                tab_spans.push(Span::styled(format!(" {dot}"), pal.bold(dot_color)));
+                tab_spans.push(Span::styled(format!("{summary} "), pal.dim_style()));
+            }
+            if i + 1 < app.targets.len() {
+                tab_spans.push(Span::raw(" "));
+            }
+        }
+        frame.render_widget(Paragraph::new(Line::from(tab_spans)), rows[1]);
+        (rows[2], rows[3])
+    } else {
+        (rows[1], rows[2])
+    };
+
+    // Compact hotkey legend + view/sort pills (tightened at < 94 cols so Tab switch stays visible).
     let view_label = if app.compact_mode { "compact" } else { "wide" };
-    let mut keys_spans = vec![
-        Span::styled(" [q]", pal.bold(pal.cyan)),
-        Span::styled(" quit ", pal.dim_style()),
-        Span::styled("[p/spc]", pal.bold(pal.amber)),
-        Span::styled(" pause ", pal.dim_style()),
-        Span::styled("[r]", pal.bold(pal.violet)),
-        Span::styled(" reset ", pal.dim_style()),
-        Span::styled("[+/-]", pal.bold(pal.emerald)),
-        Span::styled(" rate ", pal.dim_style()),
-        Span::styled("[f]", pal.bold(pal.magenta)),
-        Span::styled(format!(" {view_label} "), pal.dim_style()),
-        Span::styled("[s]", pal.bold(pal.blue)),
-        Span::styled(format!(" sort:{}", app.sort_mode.label()), pal.dim_style()),
-    ];
+    let narrow_keys = multi && area.width < 94;
+    let mut keys_spans = if narrow_keys {
+        vec![
+            Span::styled(" [q]", pal.bold(pal.cyan)),
+            Span::styled("quit ", pal.dim_style()),
+            Span::styled("[p]", pal.bold(pal.amber)),
+            Span::styled("pause ", pal.dim_style()),
+            Span::styled("[r]", pal.bold(pal.violet)),
+            Span::styled("rst ", pal.dim_style()),
+            Span::styled("[+/-]", pal.bold(pal.emerald)),
+            Span::styled("rate ", pal.dim_style()),
+            Span::styled("[f]", pal.bold(pal.magenta)),
+            Span::styled(format!("{view_label} "), pal.dim_style()),
+            Span::styled("[s]", pal.bold(pal.blue)),
+            Span::styled(format!("{} ", app.sort_mode.label()), pal.dim_style()),
+            Span::styled("[Tab/1-9]", pal.bold(pal.cyan)),
+            Span::styled("switch", pal.dim_style()),
+        ]
+    } else {
+        let mut spans = vec![
+            Span::styled(" [q]", pal.bold(pal.cyan)),
+            Span::styled(" quit ", pal.dim_style()),
+            Span::styled("[p/spc]", pal.bold(pal.amber)),
+            Span::styled(" pause ", pal.dim_style()),
+            Span::styled("[r]", pal.bold(pal.violet)),
+            Span::styled(" reset ", pal.dim_style()),
+            Span::styled("[+/-]", pal.bold(pal.emerald)),
+            Span::styled(" rate ", pal.dim_style()),
+            Span::styled("[f]", pal.bold(pal.magenta)),
+            Span::styled(format!(" {view_label} "), pal.dim_style()),
+            Span::styled("[s]", pal.bold(pal.blue)),
+            Span::styled(format!(" sort:{}", app.sort_mode.label()), pal.dim_style()),
+        ];
+        if multi {
+            spans.push(Span::styled(" [Tab/1-9]", pal.bold(pal.cyan)));
+            spans.push(Span::styled(" switch", pal.dim_style()));
+        }
+        spans
+    };
     if let Some(err) = app.last_error.as_deref()
         && !app.connected
         && area.width >= 100
@@ -906,9 +1229,9 @@ fn render_header(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: 
             pal.fg(pal.rose),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(keys_spans)), rows[1]);
+    frame.render_widget(Paragraph::new(Line::from(keys_spans)), keys_row);
 
-    // Line 3: Full-width prismatic rainbow accent rule.
+    // Full-width prismatic rainbow accent rule.
     let w = area.width as usize;
     let mut rule_spans = Vec::with_capacity(w);
     for i in 0..w {
@@ -919,7 +1242,7 @@ fn render_header(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: 
         };
         rule_spans.push(Span::styled("━", pal.fg(pal.prism_stop(t))));
     }
-    frame.render_widget(Paragraph::new(Line::from(rule_spans)), rows[2]);
+    frame.render_widget(Paragraph::new(Line::from(rule_spans)), rule_row);
 }
 
 fn render_connecting(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: &Palette) {
@@ -943,11 +1266,13 @@ fn render_connecting(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, p
             pal.bold(pal.rose),
         )));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Press q / Esc / Ctrl-C to exit.",
-        pal.dim_style(),
-    )));
+    if !app.once_mode {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Press q / Esc / Ctrl-C to exit.",
+            pal.dim_style(),
+        )));
+    }
     let p = Paragraph::new(lines)
         .block(block)
         .alignment(Alignment::Center)
@@ -989,18 +1314,33 @@ fn render_kpi_cards(
     };
     let slot_color = load_color(slot_ratio, pal);
     let bar_w = cols[0].width.saturating_sub(10).clamp(6, 20) as usize;
-    let fleet_lines = vec![
-        Line::from(vec![
+    let draining = snap.effective_draining_backends();
+    let narrow_fleet = cols[0].width < 28;
+    let fleet_line3 = if narrow_fleet && draining > 0 {
+        vec![
+            Span::styled("inf ", pal.dim_style()),
             Span::styled(
-                format!("{}/{}", snap.healthy_backends, snap.total_backends),
-                pal.bold(health_color),
+                snap.total_inflight_requests.to_string(),
+                pal.bold(if snap.total_inflight_requests > 0 {
+                    pal.cyan
+                } else {
+                    pal.dim
+                }),
             ),
-            Span::styled(" up  ", pal.dim_style()),
-            Span::styled(format!("{active}/{total_slots}"), pal.bold(slot_color)),
-            Span::styled(" slots", pal.dim_style()),
-        ]),
-        gauge_line(slot_ratio, bar_w, slot_color, pal),
-        Line::from(vec![
+            Span::styled("·p ", pal.dim_style()),
+            Span::styled(
+                snap.total_pending().to_string(),
+                pal.bold(if snap.total_pending() > 0 {
+                    pal.amber
+                } else {
+                    pal.dim
+                }),
+            ),
+            Span::styled("·drn ", pal.dim_style()),
+            Span::styled(draining.to_string(), pal.bold(pal.amber)),
+        ]
+    } else {
+        let mut spans = vec![
             Span::styled("inflight ", pal.dim_style()),
             Span::styled(
                 snap.total_inflight_requests.to_string(),
@@ -1019,7 +1359,25 @@ fn render_kpi_cards(
                     pal.dim
                 }),
             ),
+        ];
+        if draining > 0 {
+            spans.push(Span::styled(" · drn ", pal.dim_style()));
+            spans.push(Span::styled(draining.to_string(), pal.bold(pal.amber)));
+        }
+        spans
+    };
+    let fleet_lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("{}/{}", snap.healthy_backends, snap.total_backends),
+                pal.bold(health_color),
+            ),
+            Span::styled(" up  ", pal.dim_style()),
+            Span::styled(format!("{active}/{total_slots}"), pal.bold(slot_color)),
+            Span::styled(" slots", pal.dim_style()),
         ]),
+        gauge_line(slot_ratio, bar_w, slot_color, pal),
+        Line::from(fleet_line3),
     ];
     let fleet_block = card_block("Fleet & Load", pal.emerald, pal);
     frame.render_widget(Paragraph::new(fleet_lines).block(fleet_block), cols[0]);
@@ -1058,6 +1416,7 @@ fn render_kpi_cards(
 
     // Card 3: Throughput & Prefill
     let tok_s = snap.total_tok_per_sec();
+    let pf_tok_s = snap.total_prefill_tok_per_sec();
     let prefill = snap.total_inflight_prefill_tokens;
     let prefill_busy = snap.prefill_busy_threshold > 0 && prefill >= snap.prefill_busy_threshold;
     let prefill_span = if prefill_busy {
@@ -1073,6 +1432,56 @@ fn render_kpi_cards(
     } else {
         Span::styled("0 tok", pal.dim_style())
     };
+    let mut tp_line2 = vec![Span::styled("Prefill: ", pal.dim_style()), prefill_span];
+    if pf_tok_s >= 1.0 {
+        tp_line2.push(Span::styled(
+            format!(" · {}/s", format_tok_rate(pf_tok_s)),
+            pal.bold(pal.violet),
+        ));
+    }
+    let tp_line3 = if let Some(ref ttft) = snap.ttft
+        && ttft.window_samples > 0
+    {
+        let p50_color = if ttft.p50_ms < 250.0 {
+            pal.emerald
+        } else if ttft.p50_ms < 1000.0 {
+            pal.amber
+        } else {
+            pal.rose
+        };
+        let p95_color = if ttft.p95_ms < 500.0 {
+            pal.cyan
+        } else if ttft.p95_ms < 2000.0 {
+            pal.amber
+        } else {
+            pal.rose
+        };
+        if cols[2].width < 26 {
+            Line::from(vec![
+                Span::styled("TTFT ", pal.dim_style()),
+                Span::styled(format_latency_ms(ttft.p50_ms), pal.bold(p50_color)),
+                Span::styled("/", pal.dim_style()),
+                Span::styled(format_latency_ms(ttft.p95_ms), pal.bold(p95_color)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("TTFT ", pal.dim_style()),
+                Span::styled(format_latency_ms(ttft.p50_ms), pal.bold(p50_color)),
+                Span::styled(" / p95 ", pal.dim_style()),
+                Span::styled(format_latency_ms(ttft.p95_ms), pal.bold(p95_color)),
+            ])
+        }
+    } else {
+        Line::from(vec![
+            Span::styled("gen/m ", pal.dim_style()),
+            Span::styled(
+                format_tokens(snap.total_generated_last_minute()),
+                pal.fg(pal.text),
+            ),
+            Span::styled(" · thr ", pal.dim_style()),
+            Span::styled(format_tokens(snap.prefill_busy_threshold), pal.dim_style()),
+        ])
+    };
     let tp_lines = vec![
         Line::from(vec![
             Span::styled(
@@ -1084,19 +1493,8 @@ fn render_kpi_cards(
                 pal.dim_style(),
             ),
         ]),
-        Line::from(vec![
-            Span::styled("Prefill: ", pal.dim_style()),
-            prefill_span,
-        ]),
-        Line::from(vec![
-            Span::styled("gen/m ", pal.dim_style()),
-            Span::styled(
-                format_tokens(snap.total_generated_last_minute()),
-                pal.fg(pal.text),
-            ),
-            Span::styled(" · thr ", pal.dim_style()),
-            Span::styled(format_tokens(snap.prefill_busy_threshold), pal.dim_style()),
-        ]),
+        Line::from(tp_line2),
+        tp_line3,
     ];
     let tp_block = card_block("Throughput & Prefill", pal.cyan, pal);
     frame.render_widget(Paragraph::new(tp_lines).block(tp_block), cols[2]);
@@ -1281,10 +1679,14 @@ fn render_backends_table(
         .iter()
         .map(|&(orig_idx, b)| {
             let accent = pal.backend_accent(orig_idx);
-            let (dot, dot_color) = match b.health {
-                HealthState::Healthy => ("●", pal.emerald),
-                HealthState::Sleeping => ("◐", pal.amber),
-                HealthState::Unhealthy => ("●", pal.rose),
+            let (dot, dot_color) = if b.draining {
+                ("◌", pal.amber)
+            } else {
+                match b.health {
+                    HealthState::Healthy => ("●", pal.emerald),
+                    HealthState::Sleeping => ("◐", pal.amber),
+                    HealthState::Unhealthy => ("●", pal.rose),
+                }
             };
             let id_limit = if wide { 12 } else { 11 };
             let id_cell = Cell::from(Line::from(vec![
@@ -1463,7 +1865,7 @@ fn render_backends_table(
 }
 
 fn format_alarm_cell(b: &BackendStatus, wide: bool, pal: &Palette) -> Cell<'static> {
-    if !b.has_alarm() {
+    if !b.draining && !b.has_alarm() {
         return Cell::from(Span::styled(
             if wide { "✓ ok" } else { "✓" },
             pal.dim_style(),
@@ -1476,6 +1878,16 @@ fn format_alarm_cell(b: &BackendStatus, wide: bool, pal: &Palette) -> Cell<'stat
         }
         parts.push(Span::styled(label, pal.bold(color)));
     };
+    if b.draining {
+        push_part(
+            if wide {
+                "DRAIN".to_owned()
+            } else {
+                "DRN".to_owned()
+            },
+            pal.amber,
+        );
+    }
     if b.telemetry.parked_requests > 0 {
         push_part(format!("pk:{}", b.telemetry.parked_requests), pal.amber);
     }
@@ -1912,37 +2324,98 @@ fn install_panic_restore_hook() {
     }));
 }
 
+async fn poll_urls_parallel(
+    client: HttpClient,
+    urls: Vec<String>,
+    timeout: Duration,
+) -> Vec<Result<StatusSnapshot, String>> {
+    let mut handles = Vec::with_capacity(urls.len());
+    for url in urls {
+        let client = client.clone();
+        handles.push(tokio::spawn(async move {
+            fetch_status(&client, &url, timeout).await
+        }));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        match h.await {
+            Ok(res) => out.push(res),
+            Err(e) => out.push(Err(format!("poll task error: {e}"))),
+        }
+    }
+    out
+}
+
 /// Entry point for `iris top`.
 pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let base_url = normalize_target_url(&cfg.url)?;
+    let raw_urls = if cfg.urls.is_empty() {
+        vec![DEFAULT_TOP_URL.to_owned()]
+    } else {
+        cfg.urls
+    };
+    let mut specs = Vec::with_capacity(raw_urls.len());
+    for raw in &raw_urls {
+        specs.push(parse_target_spec(raw)?);
+    }
+
     let interval_ms = clamp_interval_ms(cfg.interval_ms);
     let no_color = resolve_no_color(cfg.no_color);
     let timeout = Duration::from_secs(3);
     let client = build_http_client(timeout);
-    let mut app = TopApp::new(base_url.clone(), interval_ms, no_color);
+    let mut app = TopApp::new_multi(specs, interval_ms, no_color);
+    let target_urls: Vec<String> = app.targets.iter().map(|t| t.url.clone()).collect();
 
     if cfg.once {
-        let snap = fetch_status(&client, &base_url, timeout)
-            .await
-            .map_err(|e| format!("failed to fetch {base_url}/status: {e}"))?;
-        let extra_rows = snap.backends.len().clamp(1, 10) as u16;
-        let ideal_height = (20 + extra_rows).clamp(23, 32);
-        app.apply_snapshot(snap);
-        let (width, height) = match crossterm::terminal::size() {
-            Ok((w, h)) if w >= 80 && h >= 24 => (w.min(160), h.min(ideal_height)),
-            _ => (124, ideal_height),
-        };
-        let rendered = render_once_frame(&app, width, height);
+        app.once_mode = true;
+        let results = poll_urls_parallel(client.clone(), target_urls, timeout).await;
+        let mut any_ok = false;
+        let mut first_err: Option<String> = None;
+        for (i, res) in results.into_iter().enumerate() {
+            match res {
+                Ok(snap) => {
+                    any_ok = true;
+                    app.apply_snapshot_for(i, snap);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!(
+                            "failed to fetch {}/status: {err}",
+                            app.targets[i].url
+                        ));
+                    }
+                    app.apply_error_for(i, err);
+                }
+            }
+        }
+        if !any_ok {
+            return Err(first_err
+                .unwrap_or_else(|| "failed to fetch status from target".to_owned())
+                .into());
+        }
+
         let mut stdout = io::stdout().lock();
-        stdout.write_all(rendered.as_bytes())?;
+        let multi = app.targets.len() > 1;
+        for idx in 0..app.targets.len() {
+            app.select_target(idx);
+            let extra_rows = app
+                .snapshot
+                .as_ref()
+                .map(|s| s.backends.len().clamp(1, 10) as u16)
+                .unwrap_or(2);
+            let header_extra = u16::from(multi);
+            let ideal_height = (20 + extra_rows + header_extra).clamp(23, 34);
+            let (width, height) = match crossterm::terminal::size() {
+                Ok((w, h)) if w >= 80 && h >= 24 => (w.min(160), h.min(ideal_height)),
+                _ => (124, ideal_height),
+            };
+            let rendered = render_once_frame(&app, width, height);
+            if idx > 0 {
+                stdout.write_all(b"\n")?;
+            }
+            stdout.write_all(rendered.as_bytes())?;
+        }
         stdout.flush()?;
         return Ok(());
-    }
-
-    // Initial non-fatal poll before entering alternate screen so first frame has data immediately.
-    match fetch_status(&client, &base_url, timeout).await {
-        Ok(snap) => app.apply_snapshot(snap),
-        Err(err) => app.apply_error(err),
     }
 
     install_panic_restore_hook();
@@ -1954,6 +2427,13 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mut ui_tick = tokio::time::interval(Duration::from_millis(33));
     ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Kick off the initial poll asynchronously so an unreachable target never blocks input/exit.
+    let mut inflight_poll: Option<tokio::task::JoinHandle<Vec<Result<StatusSnapshot, String>>>> =
+        Some(tokio::spawn(poll_urls_parallel(
+            client.clone(),
+            target_urls.clone(),
+            timeout,
+        )));
     let mut next_poll_at = tokio::time::Instant::now() + Duration::from_millis(app.interval_ms);
 
     let ctrl_c = tokio::signal::ctrl_c();
@@ -1966,12 +2446,29 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
             _ = &mut ctrl_c => {
                 break;
             }
-            _ = tokio::time::sleep_until(next_poll_at), if !app.paused => {
-                match fetch_status(&client, &base_url, timeout).await {
-                    Ok(snap) => app.apply_snapshot(snap),
-                    Err(err) => app.apply_error(err),
+            res = async {
+                match inflight_poll.as_mut() {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                inflight_poll = None;
+                if let Ok(results) = res {
+                    for (i, r) in results.into_iter().enumerate() {
+                        match r {
+                            Ok(snap) => app.apply_snapshot_for(i, snap),
+                            Err(err) => app.apply_error_for(i, err),
+                        }
+                    }
                 }
                 next_poll_at = tokio::time::Instant::now() + Duration::from_millis(app.interval_ms);
+            }
+            _ = tokio::time::sleep_until(next_poll_at), if !app.paused && inflight_poll.is_none() => {
+                inflight_poll = Some(tokio::spawn(poll_urls_parallel(
+                    client.clone(),
+                    target_urls.clone(),
+                    timeout,
+                )));
             }
             _ = ui_tick.tick() => {
                 let mut should_quit = false;
@@ -2000,5 +2497,8 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if let Some(handle) = inflight_poll {
+        handle.abort();
+    }
     Ok(())
 }

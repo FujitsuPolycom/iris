@@ -1,13 +1,18 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{
-    ACCEPT, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue,
+    ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue,
+    WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
@@ -19,15 +24,21 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
+use crate::config::{IrisFileConfig, ReloadFallbacks};
 use crate::metrics::{
-    HealthState, HttpClient, aggregate_json_metrics, aggregate_prometheus_metrics,
-    fetch_backend_text, poll_backend_once, spawn_scrapers,
+    HealthState, HttpClient, aggregate_json_metrics_with_healthy_count,
+    aggregate_prometheus_metrics_with_healthy_count, fetch_backend_text, poll_backend_once,
+    spawn_scrapers_live,
 };
 use crate::prefix::{PrefixAnalysis, extract_request_prefix};
-use crate::router::{RequestLease, Router, prepare_alias_request, rewrite_json_model};
+use crate::router::{
+    ReloadSummary, RequestLease, Router, prepare_alias_request, rewrite_json_model,
+};
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
+pub const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 30_000;
 pub const HEADER_ROUTER_BACKEND: &str = "x-iris-backend";
 pub const HEADER_ROUTER_REASON: &str = "x-iris-reason";
 
@@ -44,11 +55,32 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
 ];
 
 /// Configuration for the HTTP/1.1 + SSE reverse proxy layer.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProxyConfig {
     pub connect_timeout: Duration,
     pub max_body_bytes: usize,
     pub metrics_interval: Duration,
+    pub shutdown_timeout: Duration,
+    pub admin_token: Option<String>,
+    pub config_path: Option<PathBuf>,
+    pub reload_fallbacks: ReloadFallbacks,
+}
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("metrics_interval", &self.metrics_interval)
+            .field("shutdown_timeout", &self.shutdown_timeout)
+            .field(
+                "admin_token",
+                &self.admin_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("config_path", &self.config_path)
+            .field("reload_fallbacks", &self.reload_fallbacks)
+            .finish()
+    }
 }
 
 impl Default for ProxyConfig {
@@ -57,8 +89,32 @@ impl Default for ProxyConfig {
             connect_timeout: Duration::from_secs(5),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             metrics_interval: Duration::from_millis(500),
+            shutdown_timeout: Duration::from_millis(DEFAULT_SHUTDOWN_TIMEOUT_MS),
+            admin_token: None,
+            config_path: None,
+            reload_fallbacks: ReloadFallbacks::default(),
         }
     }
+}
+
+/// Fail-closed startup guard for `--admin-listen`: non-loopback admin listeners require
+/// an explicit bearer token (`IRIS_ADMIN_TOKEN` or `--admin-token-file`).
+pub fn validate_admin_bind(addr: SocketAddr, has_token: bool) -> Result<(), String> {
+    if !addr.ip().is_loopback() && !has_token {
+        return Err(format!(
+            "refusing to bind --admin-listen to non-loopback address '{addr}' without IRIS_ADMIN_TOKEN or --admin-token-file"
+        ));
+    }
+    Ok(())
+}
+
+/// Fixed domain-separation key for constant-time keyed BLAKE3 token comparison.
+const ADMIN_TOKEN_DOMAIN_KEY: [u8; 32] = *b"iris-admin-bearer-token-ct-eq-v1";
+
+/// Constant-time byte-slice comparison via keyed 32-byte BLAKE3 digests (`blake3::Hash::eq`
+/// uses constant-time comparison internally, hides secret length, and resists LLVM short-circuiting).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    blake3::keyed_hash(&ADMIN_TOKEN_DOMAIN_KEY, a) == blake3::keyed_hash(&ADMIN_TOKEN_DOMAIN_KEY, b)
 }
 
 /// Shared proxy runtime state.
@@ -66,6 +122,8 @@ pub struct ProxyState {
     pub router: Arc<Router>,
     pub client: HttpClient,
     pub config: ProxyConfig,
+    shutting_down: AtomicBool,
+    reload_lock: AsyncMutex<()>,
 }
 
 impl ProxyState {
@@ -81,7 +139,28 @@ impl ProxyState {
             router,
             client,
             config,
+            shutting_down: AtomicBool::new(false),
+            reload_lock: AsyncMutex::new(()),
         })
+    }
+
+    #[inline]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Serialized live Tier-1 config reload from `config.config_path` without blocking
+    /// Tokio worker threads or allowing overlapping reloads to apply out of order.
+    pub async fn reload_config_from_disk(&self) -> Result<ReloadSummary, String> {
+        let _guard = self.reload_lock.lock().await;
+        let Some(path) = self.config.config_path.clone() else {
+            return Err("live reload requires starting iris with --config <path>".to_owned());
+        };
+        let parsed = tokio::task::spawn_blocking(move || IrisFileConfig::load_from_path(&path))
+            .await
+            .map_err(|e| format!("config reload task failed: {e}"))??;
+        let update = parsed.to_router_reload(&self.config.reload_fallbacks)?;
+        self.router.reload(update)
     }
 
     /// Perform an immediate parallel poll of all backends (`/metrics` + `/v1/models`).
@@ -204,62 +283,202 @@ impl Body for ProxyBody {
     }
 }
 
-/// Run the `iris` HTTP/1.1 + SSE server until `shutdown` resolves.
+struct ConnGuard {
+    active: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
+}
+
+impl ConnGuard {
+    fn new(active: Arc<AtomicUsize>, drained: Arc<Notify>) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self { active, drained }
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.drained.notify_waiters();
+        }
+    }
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+fn spawn_connection(
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    state: Arc<ProxyState>,
+    is_admin_listener: bool,
+    mut shutdown_rx: watch::Receiver<bool>,
+    guard: ConnGuard,
+) {
+    let _ = stream.set_nodelay(true);
+    let io = TokioIo::new(stream);
+    tokio::spawn(async move {
+        let _guard = guard;
+        let svc = service_fn(move |req| {
+            let state = Arc::clone(&state);
+            async move {
+                Ok::<_, std::convert::Infallible>(
+                    handle_request(state, req, peer, is_admin_listener).await,
+                )
+            }
+        });
+        let conn = http1::Builder::new()
+            .keep_alive(true)
+            .serve_connection(io, svc);
+        tokio::pin!(conn);
+        tokio::select! {
+            _ = &mut conn => {}
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                conn.as_mut().graceful_shutdown();
+                let _ = conn.await;
+            }
+        }
+    });
+}
+
+async fn wait_connections_drained(active: &AtomicUsize, drained: &Notify) {
+    loop {
+        let notified = drained.notified();
+        tokio::pin!(notified);
+        // Register in Tokio's waiter list BEFORE loading `active` so a concurrent
+        // `notify_waiters()` from the last `ConnGuard::drop` can never be missed.
+        notified.as_mut().enable();
+        if active.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Run the `iris` HTTP/1.1 + SSE server until `shutdown` resolves, then gracefully drain
+/// active connections up to `state.config.shutdown_timeout`.
 pub async fn serve(
     listener: TcpListener,
     state: Arc<ProxyState>,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
-    let scrapers = spawn_scrapers(
+    serve_with_admin(listener, None, state, shutdown, std::future::pending()).await
+}
+
+/// Run the `iris` HTTP/1.1 + SSE server with an optional dedicated `--admin-listen` listener,
+/// graceful connection draining on `shutdown`, and immediate exit if `force_shutdown` resolves
+/// during the drain window.
+pub async fn serve_with_admin(
+    listener: TcpListener,
+    admin_listener: Option<TcpListener>,
+    state: Arc<ProxyState>,
+    shutdown: impl Future<Output = ()>,
+    force_shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    if let Some(ref admin) = admin_listener {
+        let addr = admin.local_addr()?;
+        validate_admin_bind(addr, state.config.admin_token.is_some())
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))?;
+    }
+
+    let scrapers = spawn_scrapers_live(
         state.client.clone(),
         state.router.backends().to_vec(),
         state.config.metrics_interval,
-        state.router.config().unhealthy_threshold,
+        state.router.unhealthy_threshold_atomic(),
     );
+
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let drained_notify = Arc::new(Notify::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     tokio::pin!(shutdown);
     loop {
+        let admin_accept = async {
+            match admin_listener.as_ref() {
+                Some(l) => l.accept().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = &mut shutdown => {
                 break;
             }
             accepted = listener.accept() => {
-                let (stream, _peer) = match accepted {
+                let (stream, peer) = match accepted {
                     Ok(pair) => pair,
-                    Err(_) => continue,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
                 };
-                let _ = stream.set_nodelay(true);
-                let io = TokioIo::new(stream);
-                let state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req| {
-                        let state = Arc::clone(&state);
-                        async move { Ok::<_, std::convert::Infallible>(handle_request(state, req).await) }
-                    });
-                    let _ = http1::Builder::new()
-                        .keep_alive(true)
-                        .serve_connection(io, svc)
-                        .await;
-                });
+                let guard = ConnGuard::new(Arc::clone(&active_conns), Arc::clone(&drained_notify));
+                spawn_connection(stream, peer, Arc::clone(&state), false, shutdown_rx.clone(), guard);
+            }
+            accepted = admin_accept => {
+                let (stream, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                };
+                let guard = ConnGuard::new(Arc::clone(&active_conns), Arc::clone(&drained_notify));
+                spawn_connection(stream, peer, Arc::clone(&state), true, shutdown_rx.clone(), guard);
             }
         }
     }
 
+    // Stop accepting new connections immediately and signal active HTTP/1.1 connections to drain.
+    drop(listener);
+    drop(admin_listener);
+    state.shutting_down.store(true, Ordering::Release);
     for handle in scrapers {
         handle.abort();
     }
+    let _ = shutdown_tx.send(true);
+
+    let remaining = active_conns.load(Ordering::Acquire);
+    if remaining > 0 && !state.config.shutdown_timeout.is_zero() {
+        tokio::pin!(force_shutdown);
+        tokio::select! {
+            _ = wait_connections_drained(&active_conns, &drained_notify) => {}
+            _ = tokio::time::sleep(state.config.shutdown_timeout) => {}
+            _ = &mut force_shutdown => {}
+        }
+    }
+
     Ok(())
 }
 
-async fn handle_request(state: Arc<ProxyState>, req: Request<Incoming>) -> Response<ProxyBody> {
+async fn handle_request(
+    state: Arc<ProxyState>,
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    is_admin_listener: bool,
+) -> Response<ProxyBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
 
+    if path == "/admin" || path.starts_with("/admin/") {
+        return handle_admin_request(state, &req, &method, &path, peer, is_admin_listener).await;
+    }
+
     match (&method, path.as_str()) {
         (&Method::GET, "/health") | (&Method::GET, "/healthz") => {
+            let shutting_down = state.is_shutting_down();
             let healthy = state.router.healthy_count();
+            let draining = state.router.draining_count();
             let total = state.router.backends().len();
-            let status = if healthy > 0 {
+            let ok = !shutting_down && healthy > 0;
+            let status = if ok {
                 StatusCode::OK
             } else {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -267,8 +486,9 @@ async fn handle_request(state: Arc<ProxyState>, req: Request<Incoming>) -> Respo
             json_response(
                 status,
                 serde_json::json!({
-                    "status": if healthy > 0 { "ok" } else { "unhealthy" },
+                    "status": if shutting_down { "shutting_down" } else if healthy > 0 { "ok" } else { "unhealthy" },
                     "healthy_backends": healthy,
+                    "draining_backends": draining,
                     "total_backends": total,
                 }),
             )
@@ -277,6 +497,11 @@ async fn handle_request(state: Arc<ProxyState>, req: Request<Incoming>) -> Respo
             json_response(StatusCode::OK, state.router.status_json())
         }
         (&Method::GET, "/metrics") => handle_metrics(state, &req).await,
+        _ if is_admin_listener => json_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            &format!("Unknown admin endpoint: {method} {path}"),
+        ),
         (&Method::GET, "/v1/models") => handle_models(state).await,
         (&Method::POST, "/v1/chat/completions")
         | (&Method::POST, "/v1/completions")
@@ -290,12 +515,160 @@ async fn handle_request(state: Arc<ProxyState>, req: Request<Incoming>) -> Respo
     }
 }
 
+fn extract_bearer_token(headers: &http::HeaderMap) -> Option<&str> {
+    let mut iter = headers.get_all(AUTHORIZATION).iter();
+    let first = iter.next()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?;
+    let mut parts = raw.split_ascii_whitespace();
+    let scheme = parts.next()?;
+    let token = parts.next()?;
+    if !scheme.eq_ignore_ascii_case("bearer") || parts.next().is_some() {
+        return None;
+    }
+    Some(token)
+}
+
+fn check_admin_auth(
+    state: &ProxyState,
+    req: &Request<Incoming>,
+    peer: SocketAddr,
+    is_admin_listener: bool,
+) -> Option<Response<ProxyBody>> {
+    match state.config.admin_token.as_deref() {
+        Some(expected) => {
+            if let Some(tok) = extract_bearer_token(req.headers())
+                && constant_time_eq(tok.as_bytes(), expected.as_bytes())
+            {
+                return None;
+            }
+            let mut resp = json_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Missing or invalid admin bearer token",
+            );
+            resp.headers_mut()
+                .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            Some(resp)
+        }
+        None => {
+            if is_admin_listener && peer.ip().is_loopback() {
+                None
+            } else if is_admin_listener {
+                Some(json_error(
+                    StatusCode::FORBIDDEN,
+                    "authentication_error",
+                    "Admin endpoint requires loopback client or bearer token",
+                ))
+            } else {
+                Some(json_error(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    "Admin endpoints are disabled",
+                ))
+            }
+        }
+    }
+}
+
+async fn handle_admin_request(
+    state: Arc<ProxyState>,
+    req: &Request<Incoming>,
+    method: &Method,
+    path: &str,
+    peer: SocketAddr,
+    is_admin_listener: bool,
+) -> Response<ProxyBody> {
+    if let Some(resp) = check_admin_auth(&state, req, peer, is_admin_listener) {
+        return resp;
+    }
+
+    if path == "/admin/backends" {
+        if *method != Method::GET {
+            return json_error(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "invalid_request_error",
+                "Use GET /admin/backends",
+            );
+        }
+        return json_response(StatusCode::OK, state.router.backends_admin_json());
+    }
+
+    if path == "/admin/reload" {
+        if *method != Method::POST {
+            return json_error(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "invalid_request_error",
+                "Use POST /admin/reload",
+            );
+        }
+        if state.config.config_path.is_none() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "Live reload requires starting iris with --config <path>",
+            );
+        }
+        return match state.reload_config_from_disk().await {
+            Ok(summary) => json_response(
+                StatusCode::OK,
+                serde_json::to_value(summary).unwrap_or_else(|_| serde_json::json!({})),
+            ),
+            Err(err) => json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_request_error",
+                &err,
+            ),
+        };
+    }
+
+    if let Some(rest) = path.strip_prefix("/admin/backends/")
+        && let Some((backend_id, action)) = rest.split_once('/')
+        && !backend_id.is_empty()
+        && matches!(action, "drain" | "undrain")
+    {
+        if *method != Method::POST {
+            return json_error(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "invalid_request_error",
+                &format!("Use POST {path}"),
+            );
+        }
+        let clear_prefix = req.uri().query().is_some_and(|q| {
+            q.split('&')
+                .any(|p| matches!(p, "clear_prefix=true" | "clear_prefix=1"))
+        });
+        let draining = action == "drain";
+        return match state
+            .router
+            .set_backend_draining(backend_id, draining, clear_prefix)
+        {
+            Ok(status) => json_response(
+                StatusCode::OK,
+                serde_json::to_value(status).unwrap_or_else(|_| serde_json::json!({})),
+            ),
+            Err(err) => json_error(StatusCode::NOT_FOUND, "invalid_request_error", &err),
+        };
+    }
+
+    json_error(
+        StatusCode::NOT_FOUND,
+        "invalid_request_error",
+        &format!("Unknown admin endpoint: {method} {path}"),
+    )
+}
+
 fn select_metrics_backends(state: &ProxyState) -> Vec<Arc<crate::router::BackendNode>> {
     let healthy: Vec<Arc<crate::router::BackendNode>> = state
         .router
         .backends()
         .iter()
-        .filter(|b| b.telemetry.health() == HealthState::Healthy)
+        .filter(|b| {
+            b.telemetry.health() == HealthState::Healthy
+                && (!b.is_draining() || b.inflight_requests() > 0)
+        })
         .cloned()
         .collect();
     if !healthy.is_empty() {
@@ -305,7 +678,10 @@ fn select_metrics_backends(state: &ProxyState) -> Vec<Arc<crate::router::Backend
         .router
         .backends()
         .iter()
-        .filter(|b| b.telemetry.health() == HealthState::Sleeping)
+        .filter(|b| {
+            b.telemetry.health() == HealthState::Sleeping
+                && (!b.is_draining() || b.inflight_requests() > 0)
+        })
         .cloned()
         .collect()
 }
@@ -353,7 +729,10 @@ async fn handle_metrics(state: Arc<ProxyState>, req: &Request<Incoming>) -> Resp
             );
         }
 
-        return json_response(StatusCode::OK, aggregate_json_metrics(&payloads));
+        return json_response(
+            StatusCode::OK,
+            aggregate_json_metrics_with_healthy_count(&payloads, state.router.healthy_count()),
+        );
     }
 
     let mut handles = Vec::with_capacity(chosen.len());
@@ -385,7 +764,8 @@ async fn handle_metrics(state: Arc<ProxyState>, req: &Request<Incoming>) -> Resp
         .iter()
         .map(|(id, text)| (id.as_str(), text.as_str()))
         .collect();
-    let mut body = aggregate_prometheus_metrics(&sample_refs);
+    let mut body =
+        aggregate_prometheus_metrics_with_healthy_count(&sample_refs, state.router.healthy_count());
     body.push_str(&state.router.render_prometheus_metrics());
 
     Response::builder()
@@ -399,12 +779,12 @@ async fn handle_metrics(state: Arc<ProxyState>, req: &Request<Incoming>) -> Resp
 }
 
 async fn handle_models(state: Arc<ProxyState>) -> Response<ProxyBody> {
-    // If no backend has cached `/v1/models` yet, trigger a fresh poll first.
+    // If no active (non-draining) backend has cached `/v1/models` yet, trigger a fresh poll first.
     let any_cached = state
         .router
         .backends()
         .iter()
-        .any(|b| b.telemetry.models_cache().raw_payload.is_some());
+        .any(|b| !b.is_draining() && b.telemetry.models_cache().raw_payload.is_some());
     if !any_cached {
         state.poll_all_once(true).await;
     }
@@ -413,14 +793,14 @@ async fn handle_models(state: Arc<ProxyState>) -> Response<ProxyBody> {
         .router
         .backends()
         .iter()
-        .filter(|b| b.telemetry.health() == HealthState::Healthy)
+        .filter(|b| b.telemetry.health() == HealthState::Healthy && !b.is_draining())
         .collect();
     if chosen.is_empty() {
         chosen = state
             .router
             .backends()
             .iter()
-            .filter(|b| b.telemetry.health() == HealthState::Sleeping)
+            .filter(|b| b.telemetry.health() == HealthState::Sleeping && !b.is_draining())
             .collect();
     }
 
@@ -479,7 +859,8 @@ async fn handle_models(state: Arc<ProxyState>) -> Response<ProxyBody> {
         );
     }
 
-    let aliases = &state.router.config().aliases;
+    let router_cfg = state.router.config();
+    let aliases = &router_cfg.aliases;
     let mut data = Vec::with_capacity(order.len() + aliases.len());
     for id in order {
         if let Some(mut entry) = merged.remove(&id) {
@@ -595,13 +976,16 @@ async fn handle_routed_proxy(
         }
     };
 
+    let router_cfg = state.router.config();
     let (body_bytes, base_body_rewritten, deferred_alias) =
         if parts.method == Method::POST && !raw_body_bytes.is_empty() {
-            match prepare_alias_request(&raw_body_bytes, &state.router.config().aliases) {
+            match prepare_alias_request(&raw_body_bytes, &router_cfg.aliases) {
                 Some(prepared) => (
                     prepared.body,
                     true,
-                    prepared.deferred_json.map(|json| (prepared.alias, json)),
+                    prepared
+                        .deferred_json
+                        .map(|json| (prepared.alias.clone(), json)),
                 ),
                 None => (raw_body_bytes, false, None),
             }
@@ -637,25 +1021,26 @@ async fn handle_routed_proxy(
         };
         exclude_mask |= 1u64 << lease.backend_idx();
 
-        let (attempt_body, body_rewritten) = if let Some((alias, ref base_json)) = deferred_alias {
-            let model_ids = lease.backend().telemetry.models_cache().model_ids;
-            let resolved = alias.resolve_backend_model(&model_ids).or_else(|| {
-                if alias.is_wildcard() {
-                    None
-                } else {
-                    Some(alias.target_model.clone())
+        let (attempt_body, body_rewritten) =
+            if let Some((ref alias, ref base_json)) = deferred_alias {
+                let model_ids = lease.backend().telemetry.models_cache().model_ids;
+                let resolved = alias.resolve_backend_model(&model_ids).or_else(|| {
+                    if alias.is_wildcard() {
+                        None
+                    } else {
+                        Some(alias.target_model.clone())
+                    }
+                });
+                match resolved
+                    .as_deref()
+                    .and_then(|target| rewrite_json_model(base_json, target))
+                {
+                    Some(rewritten) => (rewritten, true),
+                    None => (body_bytes.clone(), base_body_rewritten),
                 }
-            });
-            match resolved
-                .as_deref()
-                .and_then(|target| rewrite_json_model(base_json, target))
-            {
-                Some(rewritten) => (rewritten, true),
-                None => (body_bytes.clone(), base_body_rewritten),
-            }
-        } else {
-            (body_bytes.clone(), base_body_rewritten)
-        };
+            } else {
+                (body_bytes.clone(), base_body_rewritten)
+            };
 
         let upstream_url = format!("{}{}", lease.backend().url, path_and_query);
         let mut up_builder = Request::builder()

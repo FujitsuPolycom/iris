@@ -1,18 +1,18 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use bytes::Bytes;
 use clap::ValueEnum;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::metrics::{AtomicTelemetry, HealthState, TelemetrySnapshot};
 use crate::prefix::{MAX_BACKENDS, PrefixAnalysis, PrefixIndex, PrefixMatch};
 
 /// Routing policy selected via `--policy`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RoutingPolicy {
     /// Prefix-sticky routing with Soft-PD prefill-isolation steering.
@@ -54,12 +54,57 @@ impl RouteReason {
     }
 }
 
-/// Parsed backend specification (`http://host:port` or `name=http://host:port[,weight=W]`).
+/// Parsed backend specification (`http://host:port` or `name=http://host:port[,weight=W][,draining=true]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackendSpec {
     pub id: String,
     pub url: String,
     pub weight: f64,
+    pub draining: bool,
+}
+
+/// Validate a backend identifier (non-empty and safe in admin URL paths & Prometheus labels).
+pub fn validate_backend_id(id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("empty backend name".to_owned());
+    }
+    if id
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '%'))
+    {
+        return Err(format!(
+            "invalid backend name '{id}': whitespace, control characters, and '/', '?', '#', '%' are not allowed"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate and normalize an upstream backend HTTP(S) URL.
+pub fn validate_backend_url(url_raw: &str) -> Result<String, String> {
+    let trimmed = url_raw.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(format!(
+            "backend URL '{url_raw}' must start with http:// or https://"
+        ));
+    }
+    let normalized = trimmed.trim_end_matches('/');
+    if !(normalized.starts_with("http://") || normalized.starts_with("https://")) {
+        return Err(format!(
+            "invalid backend URL '{url_raw}': missing host (expected http://host:port)"
+        ));
+    }
+    let uri: http::Uri = normalized
+        .parse()
+        .map_err(|e| format!("invalid backend URL '{url_raw}': {e}"))?;
+    if !matches!(uri.scheme_str(), Some("http" | "https"))
+        || uri.authority().is_none()
+        || uri.host().unwrap_or("").is_empty()
+    {
+        return Err(format!(
+            "invalid backend URL '{url_raw}': missing host (expected http://host:port)"
+        ));
+    }
+    Ok(normalized.to_owned())
 }
 
 pub fn parse_backend_spec(raw: &str, index: usize) -> Result<BackendSpec, String> {
@@ -76,9 +121,7 @@ pub fn parse_backend_spec(raw: &str, index: usize) -> Result<BackendSpec, String
     let (id, url_raw) = if let Some((name, rest)) = head.split_once('=') {
         if rest.starts_with("http://") || rest.starts_with("https://") {
             let name = name.trim();
-            if name.is_empty() {
-                return Err(format!("empty backend name in '{raw}'"));
-            }
+            validate_backend_id(name).map_err(|e| format!("{e} in '{raw}'"))?;
             (name.to_owned(), rest.trim())
         } else {
             (format!("backend-{index}"), head)
@@ -87,14 +130,10 @@ pub fn parse_backend_spec(raw: &str, index: usize) -> Result<BackendSpec, String
         (format!("backend-{index}"), head)
     };
 
-    if !(url_raw.starts_with("http://") || url_raw.starts_with("https://")) {
-        return Err(format!(
-            "backend '{raw}' must start with http:// or https://"
-        ));
-    }
-    let url = url_raw.trim_end_matches('/').to_owned();
+    let url = validate_backend_url(url_raw)?;
 
     let mut weight = 1.0f64;
+    let mut draining = false;
     if let Some(attrs) = attrs_opt {
         if attrs.trim().is_empty() {
             return Err(format!("empty backend attributes after ',' in '{raw}'"));
@@ -131,6 +170,17 @@ pub fn parse_backend_spec(raw: &str, index: usize) -> Result<BackendSpec, String
                     }
                     weight = parsed;
                 }
+                "draining" | "drain" => {
+                    draining = match v {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => {
+                            return Err(format!(
+                                "invalid draining flag '{v}' in '{raw}': expected true or false"
+                            ));
+                        }
+                    };
+                }
                 _ => {
                     return Err(format!("unknown backend attribute '{k}' in '{raw}'"));
                 }
@@ -138,7 +188,12 @@ pub fn parse_backend_spec(raw: &str, index: usize) -> Result<BackendSpec, String
         }
     }
 
-    Ok(BackendSpec { id, url, weight })
+    Ok(BackendSpec {
+        id,
+        url,
+        weight,
+        draining,
+    })
 }
 
 /// Configured short model alias mapping to one or more target model names (or wildcard `*`)
@@ -437,7 +492,8 @@ pub struct BackendNode {
     pub index: usize,
     pub id: String,
     pub url: String,
-    pub weight: f64,
+    weight_bits: AtomicU64,
+    draining: AtomicBool,
     pub telemetry: AtomicTelemetry,
     pub inflight_requests: AtomicUsize,
     pub inflight_prefill_tokens: AtomicU64,
@@ -457,7 +513,8 @@ impl BackendNode {
             index,
             id: spec.id,
             url: spec.url,
-            weight: spec.weight,
+            weight_bits: AtomicU64::new(spec.weight.to_bits()),
+            draining: AtomicBool::new(spec.draining),
             telemetry: AtomicTelemetry::new(),
             inflight_requests: AtomicUsize::new(0),
             inflight_prefill_tokens: AtomicU64::new(0),
@@ -470,6 +527,31 @@ impl BackendNode {
             aborts_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub fn weight(&self) -> f64 {
+        f64::from_bits(self.weight_bits.load(Ordering::Acquire))
+    }
+
+    pub fn set_weight(&self, weight: f64) -> Result<(), String> {
+        if !weight.is_finite() || weight <= 0.0 {
+            return Err(format!(
+                "invalid weight {weight} for backend '{}': weight must be finite and > 0",
+                self.id
+            ));
+        }
+        self.weight_bits.store(weight.to_bits(), Ordering::Release);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub fn set_draining(&self, draining: bool) -> bool {
+        self.draining.swap(draining, Ordering::AcqRel)
     }
 
     pub fn inflight_requests(&self) -> usize {
@@ -510,13 +592,28 @@ impl BackendNode {
     }
 }
 
-/// Lock-free Prometheus histogram for Time-To-First-Token (`iris_ttft_seconds`).
+/// Lock-free Prometheus histogram + 256-sample rolling ring for Time-To-First-Token (`iris_ttft_seconds`).
 const TTFT_BUCKETS_SECS: [f64; 9] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
+const TTFT_RING_LEN: usize = 256;
+
+/// Live rolling TTFT quantile summary exposed in `GET /status`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TtftSummary {
+    pub count: u64,
+    pub window_samples: usize,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub avg_ms: f64,
+}
 
 struct TtftHistogram {
     buckets: [AtomicU64; 9],
     count: AtomicU64,
     sum_micros: AtomicU64,
+    /// Lock-free ring buffer storing recent TTFT observations in microseconds (`0` = unwritten).
+    recent_micros: [AtomicU32; TTFT_RING_LEN],
+    recent_cursor: AtomicU64,
 }
 
 impl Default for TtftHistogram {
@@ -525,6 +622,8 @@ impl Default for TtftHistogram {
             buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             count: AtomicU64::new(0),
             sum_micros: AtomicU64::new(0),
+            recent_micros: std::array::from_fn(|_| AtomicU32::new(0)),
+            recent_cursor: AtomicU64::new(0),
         }
     }
 }
@@ -540,14 +639,160 @@ impl TtftHistogram {
         }
         self.count.fetch_add(1, Ordering::Relaxed);
         self.sum_micros.fetch_add(micros, Ordering::Relaxed);
+
+        let slot = (self.recent_cursor.fetch_add(1, Ordering::AcqRel) as usize) % TTFT_RING_LEN;
+        let sample_us = (micros.min(u32::MAX as u64) as u32).max(1);
+        self.recent_micros[slot].store(sample_us, Ordering::Release);
     }
+
+    fn summary(&self) -> TtftSummary {
+        let count = self.count.load(Ordering::Relaxed);
+        let written = self
+            .recent_cursor
+            .load(Ordering::Acquire)
+            .min(TTFT_RING_LEN as u64) as usize;
+        let mut samples = Vec::with_capacity(written);
+        for slot in &self.recent_micros[..written] {
+            let v = slot.load(Ordering::Acquire);
+            if v > 0 {
+                samples.push(v);
+            }
+        }
+        if samples.is_empty() {
+            return TtftSummary {
+                count,
+                window_samples: 0,
+                p50_ms: 0.0,
+                p95_ms: 0.0,
+                avg_ms: 0.0,
+            };
+        }
+        samples.sort_unstable();
+        let sum_us: u64 = samples.iter().map(|&v| u64::from(v)).sum();
+        let avg_ms = round_tenths_positive((sum_us as f64 / samples.len() as f64) / 1000.0);
+        let p50_ms = round_tenths_positive(sorted_quantile_us(&samples, 0.50) / 1000.0);
+        let p95_ms = round_tenths_positive(sorted_quantile_us(&samples, 0.95) / 1000.0);
+        TtftSummary {
+            count,
+            window_samples: samples.len(),
+            p50_ms,
+            p95_ms,
+            avg_ms,
+        }
+    }
+}
+
+fn sorted_quantile_us(sorted: &[u32], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return f64::from(sorted[0]);
+    }
+    let pos = q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - lo as f64;
+    f64::from(sorted[lo]) * (1.0 - frac) + f64::from(sorted[hi]) * frac
+}
+
+#[inline]
+fn round_tenths(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        0.0
+    } else {
+        (v * 10.0).round() / 10.0
+    }
+}
+
+#[inline]
+fn round_tenths_positive(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        0.0
+    } else {
+        ((v * 10.0).round() / 10.0).max(0.1)
+    }
+}
+
+/// Snapshot returned by admin drain / undrain operations.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackendDrainStatus {
+    pub id: String,
+    pub draining: bool,
+    pub health: HealthState,
+    pub inflight_requests: usize,
+    pub inflight_prefill_tokens: u64,
+    pub healthy_backends: usize,
+    pub draining_backends: usize,
+    pub total_backends: usize,
+    pub prefix_cleared: bool,
+}
+
+/// Per-backend fields accepted by live Tier-1 reload (`SIGHUP` / `POST /admin/reload`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackendReloadSpec {
+    pub id: String,
+    pub url: String,
+    pub weight: f64,
+    pub draining: Option<bool>,
+}
+
+/// Atomic Tier-1 live-reload update for [`Router`] (weights, aliases, policy, thresholds,
+/// optional explicit drain flags; preserves backend topology and warm prefix LRU).
+#[derive(Debug, Clone)]
+pub struct RouterReload {
+    pub policy: RoutingPolicy,
+    pub shared_selene: bool,
+    pub prefill_busy_threshold: u64,
+    pub max_prefix_imbalance: Option<u64>,
+    pub unhealthy_threshold: u32,
+    pub aliases: Vec<ModelAlias>,
+    pub backends: Vec<BackendReloadSpec>,
+}
+
+/// Summary returned after a successful live reload.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReloadSummary {
+    pub status: &'static str,
+    pub policy: RoutingPolicy,
+    pub shared_selene: bool,
+    pub max_prefix_imbalance: u64,
+    pub prefill_busy_threshold: u64,
+    pub aliases_count: usize,
+    pub backends_updated: usize,
+}
+
+fn validate_aliases(aliases: &[ModelAlias]) -> Result<(), String> {
+    let mut seen_aliases = HashSet::with_capacity(aliases.len());
+    for alias in aliases {
+        if alias.alias.trim().is_empty() {
+            return Err("empty model alias name".to_owned());
+        }
+        if alias.target_model.trim().is_empty()
+            || alias.target_models.is_empty()
+            || alias.target_models.iter().any(|t| t.trim().is_empty())
+        {
+            return Err(format!("empty target model for alias '{}'", alias.alias));
+        }
+        if alias.target_models.len() > 1 && alias.target_models.iter().any(|t| t == "*") {
+            return Err(format!(
+                "invalid alias '{}': wildcard '*' cannot be combined with explicit targets",
+                alias.alias
+            ));
+        }
+        if !seen_aliases.insert(alias.alias.clone()) {
+            return Err(format!("duplicate model alias '{}'", alias.alias));
+        }
+    }
+    Ok(())
 }
 
 /// Core Prefix-Sticky + Soft-PD scheduler.
 pub struct Router {
     backends: Vec<Arc<BackendNode>>,
     prefix_index: PrefixIndex,
-    config: RouterConfig,
+    config: RwLock<Arc<RouterConfig>>,
+    unhealthy_threshold_live: Arc<AtomicU32>,
     rr_cursor: AtomicUsize,
     ttft: TtftHistogram,
     started_at: Instant,
@@ -564,6 +809,7 @@ impl Router {
         let mut seen = HashSet::with_capacity(specs.len());
         let mut backends = Vec::with_capacity(specs.len());
         for (idx, spec) in specs.into_iter().enumerate() {
+            validate_backend_id(&spec.id)?;
             if !spec.weight.is_finite() || spec.weight <= 0.0 {
                 return Err(format!(
                     "invalid weight {} for backend '{}': weight must be finite and > 0",
@@ -576,27 +822,15 @@ impl Router {
             backends.push(Arc::new(BackendNode::new(idx, spec)));
         }
 
-        let mut seen_aliases = HashSet::with_capacity(config.aliases.len());
-        for alias in &config.aliases {
-            if alias.alias.trim().is_empty() {
-                return Err("empty model alias name".to_owned());
-            }
-            if alias.target_model.trim().is_empty()
-                || alias.target_models.is_empty()
-                || alias.target_models.iter().any(|t| t.trim().is_empty())
-            {
-                return Err(format!("empty target model for alias '{}'", alias.alias));
-            }
-            if !seen_aliases.insert(alias.alias.clone()) {
-                return Err(format!("duplicate model alias '{}'", alias.alias));
-            }
-        }
+        validate_aliases(&config.aliases)?;
 
         let prefix_index = PrefixIndex::new(config.prefix_lru_entries);
+        let unhealthy_threshold_live = Arc::new(AtomicU32::new(config.unhealthy_threshold.max(1)));
         Ok(Arc::new(Self {
             backends,
             prefix_index,
-            config,
+            config: RwLock::new(Arc::new(config)),
+            unhealthy_threshold_live,
             rr_cursor: AtomicUsize::new(0),
             ttft: TtftHistogram::default(),
             started_at: Instant::now(),
@@ -607,19 +841,177 @@ impl Router {
         &self.backends
     }
 
-    pub fn config(&self) -> &RouterConfig {
-        &self.config
+    pub fn config(&self) -> Arc<RouterConfig> {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Live-reloadable atomic `unhealthy_threshold` shared with background scrapers.
+    pub fn unhealthy_threshold_atomic(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.unhealthy_threshold_live)
     }
 
     pub fn prefix_index(&self) -> &PrefixIndex {
         &self.prefix_index
     }
 
+    /// Count of routable healthy backends (`health == Healthy && !draining`).
     pub fn healthy_count(&self) -> usize {
         self.backends
             .iter()
-            .filter(|b| b.telemetry.health() == HealthState::Healthy)
+            .filter(|b| b.telemetry.health() == HealthState::Healthy && !b.is_draining())
             .count()
+    }
+
+    /// Count of backends currently marked draining.
+    pub fn draining_count(&self) -> usize {
+        self.backends.iter().filter(|b| b.is_draining()).count()
+    }
+
+    /// Live rolling TTFT summary from the lock-free 256-sample ring.
+    pub fn ttft_summary(&self) -> TtftSummary {
+        self.ttft.summary()
+    }
+
+    /// Observe a synthetic TTFT duration (primarily for testing quantile reporting).
+    pub fn observe_ttft(&self, elapsed: std::time::Duration) {
+        self.ttft.observe(elapsed);
+    }
+
+    /// Set or clear draining state for backend `id`, optionally clearing its warm prefix bits.
+    pub fn set_backend_draining(
+        &self,
+        id: &str,
+        draining: bool,
+        clear_prefix: bool,
+    ) -> Result<BackendDrainStatus, String> {
+        let Some(backend) = self.backends.iter().find(|b| b.id == id) else {
+            return Err(format!("unknown backend '{id}'"));
+        };
+        backend.set_draining(draining);
+        if clear_prefix {
+            self.prefix_index.clear_backend(backend.index);
+        }
+        Ok(BackendDrainStatus {
+            id: backend.id.clone(),
+            draining: backend.is_draining(),
+            health: backend.telemetry.health(),
+            inflight_requests: backend.inflight_requests(),
+            inflight_prefill_tokens: backend.inflight_prefill_tokens(),
+            healthy_backends: self.healthy_count(),
+            draining_backends: self.draining_count(),
+            total_backends: self.backends.len(),
+            prefix_cleared: clear_prefix,
+        })
+    }
+
+    /// JSON listing of all backends for `GET /admin/backends`.
+    pub fn backends_admin_json(&self) -> serde_json::Value {
+        let items: Vec<serde_json::Value> = self
+            .backends
+            .iter()
+            .map(|b| {
+                serde_json::json!({
+                    "id": b.id,
+                    "url": b.url,
+                    "weight": b.weight(),
+                    "health": b.telemetry.health(),
+                    "draining": b.is_draining(),
+                    "inflight_requests": b.inflight_requests(),
+                    "inflight_prefill_tokens": b.inflight_prefill_tokens(),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "healthy_backends": self.healthy_count(),
+            "draining_backends": self.draining_count(),
+            "total_backends": self.backends.len(),
+            "backends": items,
+        })
+    }
+
+    /// Atomically validate and apply a Tier-1 live config reload (weights, aliases, policy,
+    /// Soft-PD thresholds, and optional explicit drain flags) without losing warm prefix LRU.
+    pub fn reload(&self, update: RouterReload) -> Result<ReloadSummary, String> {
+        validate_aliases(&update.aliases)?;
+
+        if update.backends.len() != self.backends.len() {
+            return Err(format!(
+                "live reload cannot add or remove backends (running {}, config has {}); restart iris to change backend topology",
+                self.backends.len(),
+                update.backends.len()
+            ));
+        }
+
+        let mut seen = HashSet::with_capacity(update.backends.len());
+        let mut updates: Vec<(usize, f64, Option<bool>)> =
+            Vec::with_capacity(update.backends.len());
+        for spec in &update.backends {
+            if !seen.insert(spec.id.as_str()) {
+                return Err(format!(
+                    "duplicate backend id '{}' in reload config",
+                    spec.id
+                ));
+            }
+            if !spec.weight.is_finite() || spec.weight <= 0.0 {
+                return Err(format!(
+                    "invalid weight {} for backend '{}': weight must be finite and > 0",
+                    spec.weight, spec.id
+                ));
+            }
+            let Some(existing) = self.backends.iter().find(|b| b.id == spec.id) else {
+                return Err(format!(
+                    "live reload cannot add unknown backend '{}'; restart iris to change backend topology",
+                    spec.id
+                ));
+            };
+            let norm_url = spec.url.trim().trim_end_matches('/');
+            if existing.url != norm_url {
+                return Err(format!(
+                    "live reload cannot change URL for backend '{}' (running '{}', config '{}'); restart iris to change backend topology",
+                    spec.id, existing.url, norm_url
+                ));
+            }
+            updates.push((existing.index, spec.weight, spec.draining));
+        }
+
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+        let eff_unhealthy = update.unhealthy_threshold.max(1);
+        let new_cfg = RouterConfig {
+            policy: update.policy,
+            shared_selene: update.shared_selene,
+            prefill_busy_threshold: update.prefill_busy_threshold,
+            prefix_lru_entries: guard.prefix_lru_entries,
+            unhealthy_threshold: eff_unhealthy,
+            max_prefix_imbalance: update.max_prefix_imbalance,
+            aliases: update.aliases,
+        };
+        let summary = ReloadSummary {
+            status: "reloaded",
+            policy: new_cfg.policy,
+            shared_selene: new_cfg.shared_selene,
+            max_prefix_imbalance: new_cfg.effective_max_prefix_imbalance(),
+            prefill_busy_threshold: new_cfg.prefill_busy_threshold,
+            aliases_count: new_cfg.aliases.len(),
+            backends_updated: updates.len(),
+        };
+        // Keep the write guard held while publishing backend weight/drain updates and
+        // live unhealthy_threshold so concurrent reloads can never interleave torn state.
+        *guard = Arc::new(new_cfg);
+        self.unhealthy_threshold_live
+            .store(eff_unhealthy, Ordering::Release);
+        for (idx, weight, draining_opt) in updates {
+            let b = &self.backends[idx];
+            let _ = b.set_weight(weight);
+            if let Some(d) = draining_opt {
+                b.set_draining(d);
+            }
+        }
+        drop(guard);
+
+        Ok(summary)
     }
 
     /// Select the optimal backend and return an RAII [`RequestLease`] that tracks
@@ -629,14 +1021,15 @@ impl Router {
         analysis: Option<PrefixAnalysis>,
         exclude_mask: u64,
     ) -> Option<RequestLease> {
+        let cfg = self.config();
         let num = self.backends.len();
         let requested_model = analysis.as_ref().and_then(|a| a.model.as_deref());
 
-        // Step 1: Filter excluded and unhealthy backends; keep sleeping only as fallback.
+        // Step 1: Filter excluded, draining, and unhealthy backends; keep sleeping only as fallback.
         let mut healthy_idxs: Vec<usize> = Vec::with_capacity(num);
         let mut sleeping_idxs: Vec<usize> = Vec::with_capacity(num);
         for (i, b) in self.backends.iter().enumerate() {
-            if (exclude_mask & (1u64 << i)) != 0 {
+            if (exclude_mask & (1u64 << i)) != 0 || b.is_draining() {
                 continue;
             }
             match b.telemetry.health() {
@@ -656,7 +1049,7 @@ impl Router {
 
         // Step 2: Optional model-capability filtering when backends advertise models.
         if let Some(model) = requested_model {
-            let matched_alias = self.config.aliases.iter().find(|a| a.alias == model);
+            let matched_alias = cfg.aliases.iter().find(|a| a.alias == model);
             let backend_serves = |b: &BackendNode| -> Option<bool> {
                 if let Some(alias) = matched_alias {
                     let cache = b.telemetry.models_cache();
@@ -698,7 +1091,7 @@ impl Router {
         };
 
         let req_total_tokens = analysis.as_ref().map(|a| a.estimated_tokens).unwrap_or(0);
-        let threshold = self.config.prefill_busy_threshold;
+        let threshold = cfg.prefill_busy_threshold;
 
         // Snapshot candidate telemetry once for a consistent scoring pass.
         struct Candidate {
@@ -722,6 +1115,7 @@ impl Router {
 
         for &idx in &eligible {
             let b = &self.backends[idx];
+            let weight = b.weight();
             let router_inflight = b.inflight_requests() as u64;
             let snap = b.telemetry.snapshot();
             let completed_since_scrape = snap
@@ -732,7 +1126,7 @@ impl Router {
             } else {
                 router_inflight
             };
-            let projected_norm_load = (effective_active as f64 + 1.0) / b.weight;
+            let projected_norm_load = (effective_active as f64 + 1.0) / weight;
             min_projected_norm_load = min_projected_norm_load.min(projected_norm_load);
 
             let prefill_tokens = b.inflight_prefill_tokens();
@@ -749,7 +1143,7 @@ impl Router {
 
             cands.push(Candidate {
                 idx,
-                weight: b.weight,
+                weight,
                 snap,
                 effective_active,
                 projected_norm_load,
@@ -764,7 +1158,7 @@ impl Router {
         }
 
         // Step 4: Score every eligible backend transparently.
-        let max_imbalance = self.config.effective_max_prefix_imbalance();
+        let max_imbalance = cfg.effective_max_prefix_imbalance();
         let is_over_imbalance = |c: &Candidate| -> bool {
             let weighted_imbalance =
                 (c.effective_active as f64 + 1.0) - min_projected_norm_load * c.weight;
@@ -805,7 +1199,7 @@ impl Router {
             };
 
             let over_imbalance = is_over_imbalance(c);
-            let prefix_credit = match self.config.policy {
+            let prefix_credit = match cfg.policy {
                 RoutingPolicy::LeastLoaded => 0.0,
                 RoutingPolicy::Prefix | RoutingPolicy::SoftPd => {
                     if c.pmatch.matched_blocks > 0 || c.pmatch.matched_bytes > 0 {
@@ -824,7 +1218,7 @@ impl Router {
                             // With --shared-selene, scale down prefix stickiness when the
                             // sticky backend is busy or prefilling so idle peers can absorb
                             // traffic using ~99.7% Selene cross-pair KV restore.
-                            if self.config.shared_selene
+                            if cfg.shared_selene
                                 && (c.projected_norm_load > min_projected_norm_load + 1e-9
                                     || c.is_prefill_busy)
                             {
@@ -842,7 +1236,7 @@ impl Router {
             let base_score =
                 sat_penalty + load_cost + queue_cost + kv_cost + preemption_cost - prefix_credit;
 
-            let soft_pd_penalty = if self.config.policy == RoutingPolicy::SoftPd
+            let soft_pd_penalty = if cfg.policy == RoutingPolicy::SoftPd
                 && c.is_prefill_busy
                 && any_non_prefill_busy
             {
@@ -905,7 +1299,7 @@ impl Router {
 
         let reason = if exclude_mask != 0 || using_sleeping_fallback {
             RouteReason::Fallback
-        } else if self.config.policy == RoutingPolicy::SoftPd
+        } else if cfg.policy == RoutingPolicy::SoftPd
             && !chosen.is_prefill_busy
             && ((chosen.idx != base_best.idx && base_best.is_prefill_busy)
                 || (req_total_tokens < threshold
@@ -916,7 +1310,7 @@ impl Router {
                     })))
         {
             RouteReason::SoftPd
-        } else if self.config.policy != RoutingPolicy::LeastLoaded
+        } else if cfg.policy != RoutingPolicy::LeastLoaded
             && (chosen.pmatch.matched_blocks > 0 || chosen.pmatch.matched_bytes > 0)
         {
             RouteReason::PrefixHit
@@ -954,12 +1348,16 @@ impl Router {
 
     /// Build JSON status payload for `GET /status`.
     pub fn status_json(&self) -> serde_json::Value {
+        let cfg = self.config();
         let mut total_inflight_requests = 0usize;
         let mut total_inflight_prefill_tokens = 0u64;
         let mut total_routed = 0u64;
         let mut total_prefix_hits = 0u64;
         let mut total_soft_pd_steers = 0u64;
         let mut healthy_backends = 0usize;
+        let mut draining_backends = 0usize;
+        let mut total_decode_tok_per_sec = 0.0f64;
+        let mut total_prefill_tok_per_sec = 0.0f64;
 
         let mut backends_json = Vec::with_capacity(self.backends.len());
         for b in &self.backends {
@@ -970,8 +1368,14 @@ impl Router {
             let routed = b.routed_total.load(Ordering::Relaxed);
             let prefix_hits = b.routed_prefix_hit.load(Ordering::Relaxed);
             let soft_pd = b.routed_soft_pd.load(Ordering::Relaxed);
+            let draining = b.is_draining();
+            let decode_tps = round_tenths(snap.decode_tok_per_sec);
+            let prefill_tps = round_tenths(snap.prefill_tok_per_sec);
 
-            if snap.health == HealthState::Healthy {
+            if draining {
+                draining_backends += 1;
+            }
+            if snap.health == HealthState::Healthy && !draining {
                 healthy_backends += 1;
             }
             total_inflight_requests += inflight;
@@ -979,14 +1383,19 @@ impl Router {
             total_routed += routed;
             total_prefix_hits += prefix_hits;
             total_soft_pd_steers += soft_pd;
+            total_decode_tok_per_sec += decode_tps;
+            total_prefill_tok_per_sec += prefill_tps;
 
             backends_json.push(serde_json::json!({
                 "id": b.id,
                 "url": b.url,
-                "weight": b.weight,
+                "weight": b.weight(),
                 "health": snap.health,
+                "draining": draining,
                 "inflight_requests": inflight,
                 "inflight_prefill_tokens": prefill,
+                "decode_tok_per_sec": decode_tps,
+                "prefill_tok_per_sec": prefill_tps,
                 "routed_total": routed,
                 "prefix_hits_total": prefix_hits,
                 "soft_pd_steers_total": soft_pd,
@@ -1006,25 +1415,30 @@ impl Router {
         } else {
             0.0
         };
+        let ttft = self.ttft.summary();
 
         serde_json::json!({
             "status": if healthy_backends > 0 { "ok" } else { "degraded" },
             "uptime_s": (self.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-            "policy": self.config.policy.as_str(),
-            "shared_selene": self.config.shared_selene,
-            "max_prefix_imbalance": self.config.effective_max_prefix_imbalance(),
-            "prefill_busy_threshold": self.config.prefill_busy_threshold,
+            "policy": cfg.policy.as_str(),
+            "shared_selene": cfg.shared_selene,
+            "max_prefix_imbalance": cfg.effective_max_prefix_imbalance(),
+            "prefill_busy_threshold": cfg.prefill_busy_threshold,
             "healthy_backends": healthy_backends,
+            "draining_backends": draining_backends,
             "total_backends": self.backends.len(),
             "prefix_lru_entries": self.prefix_index.len(),
             "prefix_lru_capacity": self.prefix_index.capacity(),
             "total_inflight_requests": total_inflight_requests,
             "total_inflight_prefill_tokens": total_inflight_prefill_tokens,
+            "total_decode_tok_per_sec": round_tenths(total_decode_tok_per_sec),
+            "total_prefill_tok_per_sec": round_tenths(total_prefill_tok_per_sec),
             "total_routed": total_routed,
             "total_prefix_hits": total_prefix_hits,
             "prefix_hit_rate": prefix_hit_rate,
             "total_soft_pd_steers": total_soft_pd_steers,
-            "aliases": self.config.aliases,
+            "ttft": ttft,
+            "aliases": cfg.aliases,
             "backends": backends_json,
         })
     }
@@ -1113,6 +1527,14 @@ impl Router {
             let id = escape_prom_label(&b.id);
             let val = usize::from(b.telemetry.health() == HealthState::Healthy);
             let _ = writeln!(out, "iris_backend_healthy{{backend=\"{id}\"}} {val}");
+        }
+
+        out.push_str("# HELP iris_backend_draining Backend drain status (1=draining, 0=active).\n");
+        out.push_str("# TYPE iris_backend_draining gauge\n");
+        for b in &self.backends {
+            let id = escape_prom_label(&b.id);
+            let val = usize::from(b.is_draining());
+            let _ = writeln!(out, "iris_backend_draining{{backend=\"{id}\"}} {val}");
         }
 
         out.push_str(

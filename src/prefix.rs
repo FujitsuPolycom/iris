@@ -759,6 +759,7 @@ struct LruTable {
     capacity: usize,
     nodes: Vec<LruNode>,
     index: FastU64Map<usize>,
+    free_list: Vec<usize>,
     head: Option<usize>,
     tail: Option<usize>,
 }
@@ -770,6 +771,7 @@ impl LruTable {
             capacity: cap,
             nodes: Vec::with_capacity(cap.min(4096)),
             index: FastU64Map::default(),
+            free_list: Vec::new(),
             head: None,
             tail: None,
         }
@@ -789,12 +791,22 @@ impl LruTable {
     }
 
     fn insert_backend(&mut self, key: u64, bit: u64) {
+        if bit == 0 {
+            return;
+        }
         if let Some(&idx) = self.index.get(&key) {
             self.nodes[idx].backend_mask |= bit;
             self.move_to_front(idx);
             return;
         }
-        let idx = if self.nodes.len() < self.capacity {
+        let idx = if let Some(free_idx) = self.free_list.pop() {
+            let node = &mut self.nodes[free_idx];
+            node.key = key;
+            node.backend_mask = bit;
+            node.prev = None;
+            node.next = self.head;
+            free_idx
+        } else if self.nodes.len() < self.capacity {
             let idx = self.nodes.len();
             self.nodes.push(LruNode {
                 key,
@@ -822,6 +834,24 @@ impl LruTable {
         }
         self.head = Some(idx);
         self.index.insert(key, idx);
+    }
+
+    fn clear_mask_bits(&mut self, keep_mask: u64) {
+        for idx in 0..self.nodes.len() {
+            let mask = self.nodes[idx].backend_mask;
+            if mask == 0 {
+                continue;
+            }
+            let updated = mask & keep_mask;
+            self.nodes[idx].backend_mask = updated;
+            if updated == 0 {
+                let key = self.nodes[idx].key;
+                self.index.remove(&key);
+                self.detach(idx);
+                self.nodes[idx].key = 0;
+                self.free_list.push(idx);
+            }
+        }
     }
 
     fn move_to_front(&mut self, idx: usize) {
@@ -969,5 +999,16 @@ impl PrefixIndex {
         for &block_hash in &analysis.blocks {
             table.insert_backend(block_hash, bit);
         }
+    }
+
+    /// Clear `backend_idx`'s warm-prefix bit from all retained LRU entries, reclaiming
+    /// any entries whose backend mask drops to zero without evicting live peer prefixes.
+    pub fn clear_backend(&self, backend_idx: usize) {
+        if backend_idx >= MAX_BACKENDS {
+            return;
+        }
+        let keep_mask = !(1u64 << backend_idx);
+        let mut table = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        table.clear_mask_bits(keep_mask);
     }
 }

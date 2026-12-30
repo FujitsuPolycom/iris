@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
 use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame};
 use http_body_util::{BodyExt, Full};
@@ -21,7 +21,9 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 
-use iris::proxy::{HEADER_ROUTER_BACKEND, HEADER_ROUTER_REASON, ProxyConfig, ProxyState, serve};
+use iris::proxy::{
+    HEADER_ROUTER_BACKEND, HEADER_ROUTER_REASON, ProxyConfig, ProxyState, serve, serve_with_admin,
+};
 use iris::router::{Router, RouterConfig, RoutingPolicy, parse_backend_spec, parse_model_alias};
 
 struct ChannelBody {
@@ -1354,4 +1356,688 @@ async fn integration_heterogeneous_weighted_multi_target_alias_and_cross_tier_fa
 
     shutdown.notify_waiters();
     b_spark.stop();
+}
+
+#[tokio::test]
+async fn integration_graceful_shutdown_drains_inflight_sse_and_closes_idle_keepalive() {
+    let b0 = MockBackend::start("pair-a", 16, 0).await;
+    b0.use_gates.store(true, Ordering::Release);
+
+    let specs = vec![parse_backend_spec(&format!("pair-a={}", b0.url()), 0).unwrap()];
+    let router = Router::new(specs, RouterConfig::default()).unwrap();
+    let state = ProxyState::new(
+        router,
+        ProxyConfig {
+            metrics_interval: Duration::ZERO,
+            shutdown_timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+    );
+    state.poll_all_once(true).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+    let state_srv = Arc::clone(&state);
+    let srv_handle = tokio::spawn(async move {
+        serve(listener, state_srv, async move {
+            let _ = shut_rx.await;
+        })
+        .await
+    });
+
+    // Open an idle keep-alive connection (via /health) AND an active gated SSE stream.
+    let idle_client = test_client();
+    let health = idle_client
+        .get(format!("http://{addr}/health").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    let _ = health.into_body().collect().await.unwrap();
+
+    let stream_client = test_client();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "NemoChonk-Test",
+        "stream": true,
+        "prompt": "Graceful drain SSE stream"
+    }))
+    .unwrap();
+    let mut sse_resp = stream_client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    // Emit chunk 1 so stream is actively mid-generation.
+    b0.gate_first_chunk.notify_one();
+    let frame1 = tokio::time::timeout(Duration::from_secs(2), sse_resp.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&frame1.into_data().unwrap())
+            .unwrap()
+            .contains("tok1")
+    );
+
+    // Trigger graceful shutdown while stream is still open!
+    let _ = shut_tx.send(());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !state.is_shutting_down() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(state.is_shutting_down());
+    assert!(
+        !srv_handle.is_finished(),
+        "server must wait for in-flight SSE stream before exiting"
+    );
+
+    // New connections must be refused once shutdown starts.
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+
+    // Finish chunk 2 -> SSE completes cleanly and serve() exits well before the 5s timeout!
+    b0.gate_second_chunk.notify_one();
+    let rest = sse_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(std::str::from_utf8(&rest).unwrap().contains("[DONE]"));
+
+    let exit_res = tokio::time::timeout(Duration::from_secs(2), srv_handle)
+        .await
+        .expect("server must exit promptly after active SSE finishes and idle keep-alive closes")
+        .unwrap();
+    assert!(exit_res.is_ok());
+
+    drop(idle_client);
+    b0.stop();
+}
+
+#[tokio::test]
+async fn integration_admin_drain_undrain_security_and_live_reload() {
+    let b0 = MockBackend::start("pair-a", 32, 0).await;
+    let b1 = MockBackend::start("pair-b", 32, 0).await;
+
+    // Part A: Dedicated loopback admin listener (no token) + disabled /admin/* on main listener.
+    let specs = vec![
+        parse_backend_spec(&format!("pair-a={},weight=2", b0.url()), 0).unwrap(),
+        parse_backend_spec(&format!("pair-b={},weight=1", b1.url()), 1).unwrap(),
+    ];
+    let router = Router::new(specs, RouterConfig::default()).unwrap();
+    let state = ProxyState::new(
+        router,
+        ProxyConfig {
+            metrics_interval: Duration::ZERO,
+            ..Default::default()
+        },
+    );
+    state.poll_all_once(true).await;
+
+    let main_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let main_addr = main_listener.local_addr().unwrap();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+    let state_srv = Arc::clone(&state);
+    let srv = tokio::spawn(async move {
+        let _ = serve_with_admin(
+            main_listener,
+            Some(admin_listener),
+            state_srv,
+            async move {
+                let _ = shut_rx.await;
+            },
+            std::future::pending(),
+        )
+        .await;
+    });
+
+    let client = test_client();
+
+    // Main listener refuses /admin/* when no token is configured (404).
+    let main_admin = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{main_addr}/admin/backends/pair-a/drain"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(main_admin.status(), StatusCode::NOT_FOUND);
+
+    // Admin listener refuses /v1/* inference traffic (404) and serves GET /admin/backends (200).
+    let admin_v1 = client
+        .get(format!("http://{admin_addr}/v1/models").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(admin_v1.status(), StatusCode::NOT_FOUND);
+
+    let list_resp = client
+        .get(
+            format!("http://{admin_addr}/admin/backends")
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+
+    // Warm prefix on pair-a, then open a gated SSE stream on pair-a and drain pair-a mid-stream!
+    let shared_sys = "Drain-safe warm prefix test system prompt. ".repeat(14);
+    let req_body = serde_json::to_vec(&serde_json::json!({
+        "model": "NemoChonk-Test",
+        "stream": true,
+        "messages": [
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Warm turn"}
+        ]
+    }))
+    .unwrap();
+    let warm = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{main_addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(req_body.clone())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(warm.headers().get(HEADER_ROUTER_BACKEND).unwrap(), "pair-a");
+    let _ = warm.into_body().collect().await.unwrap();
+
+    b0.use_gates.store(true, Ordering::Release);
+    let mut inflight_resp = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{main_addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(req_body.clone())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inflight_resp.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+        "pair-a"
+    );
+
+    // Drain pair-a via loopback admin listener while inflight_resp is mid-stream.
+    let drain_resp = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{admin_addr}/admin/backends/pair-a/drain"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drain_resp.status(), StatusCode::OK);
+    let drain_json: serde_json::Value =
+        serde_json::from_slice(&drain_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(drain_json["draining"], true);
+    assert_eq!(drain_json["inflight_requests"], 1);
+    assert_eq!(drain_json["healthy_backends"], 1);
+
+    // New traffic routes exclusively to pair-b; /v1/models reflects only pair-b (32 slots).
+    let next_req = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{main_addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(req_body.clone())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        next_req.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+        "pair-b"
+    );
+    let _ = next_req.into_body().collect().await.unwrap();
+
+    let models_resp = client
+        .get(format!("http://{main_addr}/v1/models").parse().unwrap())
+        .await
+        .unwrap();
+    let models_json: serde_json::Value =
+        serde_json::from_slice(&models_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(models_json["data"][0]["flare"]["max_concurrency"], 32);
+
+    // In-flight SSE on drained pair-a finishes cleanly!
+    b0.gate_first_chunk.notify_one();
+    let first = inflight_resp.body_mut().frame().await.unwrap().unwrap();
+    assert!(
+        std::str::from_utf8(&first.into_data().unwrap())
+            .unwrap()
+            .contains("tok1")
+    );
+    b0.gate_second_chunk.notify_one();
+    let rest = inflight_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert!(std::str::from_utf8(&rest).unwrap().contains("[DONE]"));
+    b0.use_gates.store(false, Ordering::Release);
+
+    // /metrics reports iris_backend_draining{backend="pair-a"} 1 and healthy_backends=1.
+    let prom_resp = client
+        .get(format!("http://{main_addr}/metrics").parse().unwrap())
+        .await
+        .unwrap();
+    let prom_text = String::from_utf8(
+        prom_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(prom_text.contains("iris_backend_draining{backend=\"pair-a\"} 1\n"));
+    assert!(prom_text.contains("iris_backend_draining{backend=\"pair-b\"} 0\n"));
+
+    // Undrain pair-a -> warm prefix still sticks on pair-a!
+    let undrain_resp = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{admin_addr}/admin/backends/pair-a/undrain"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(undrain_resp.status(), StatusCode::OK);
+    let back_on_a = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{main_addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(req_body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        back_on_a.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+        "pair-a"
+    );
+    assert_eq!(
+        back_on_a.headers().get(HEADER_ROUTER_REASON).unwrap(),
+        "prefix-hit"
+    );
+    let _ = back_on_a.into_body().collect().await.unwrap();
+
+    // Verify admin method/path error codes: 405 on GET drain, 404 unknown backend, 400 reload without --config.
+    let bad_method = client
+        .get(
+            format!("http://{admin_addr}/admin/backends/pair-a/drain")
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    let unknown_backend = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{admin_addr}/admin/backends/missing/drain"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_backend.status(), StatusCode::NOT_FOUND);
+
+    let reload_no_cfg = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{admin_addr}/admin/reload"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reload_no_cfg.status(), StatusCode::BAD_REQUEST);
+
+    // Drain with ?clear_prefix=true removes pair-a's warm prefix entries from the LRU.
+    let clear_drain = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "http://{admin_addr}/admin/backends/pair-a/drain?clear_prefix=true"
+                ))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clear_drain.status(), StatusCode::OK);
+    let clear_json: serde_json::Value =
+        serde_json::from_slice(&clear_drain.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(clear_json["prefix_cleared"], true);
+
+    // Draining pair-b too leaves 0 routable healthy backends -> /health 503 & flare_proxy_healthy_backends 0!
+    let _ = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{admin_addr}/admin/backends/pair-b/drain"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let all_drained_health = client
+        .get(format!("http://{main_addr}/health").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(all_drained_health.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let all_drained_prom = client
+        .get(format!("http://{main_addr}/metrics").parse().unwrap())
+        .await
+        .unwrap();
+    let all_drained_text = String::from_utf8(
+        all_drained_prom
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(all_drained_text.contains("flare_proxy_healthy_backends 0\n"));
+
+    let _ = shut_tx.send(());
+    let _ = srv.await;
+
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    // Part B: Bearer-token auth on main listener + live JSON config reload via POST /admin/reload.
+    let cfg_path =
+        std::env::temp_dir().join(format!("iris-v04-reload-{}.json", std::process::id()));
+    let _cfg_guard = TempFileGuard(cfg_path.clone());
+    let initial_cfg = serde_json::json!({
+        "policy": "soft-pd",
+        "backends": [
+            { "id": "pair-a", "url": b0.url(), "weight": 1.0 },
+            { "id": "pair-b", "url": b1.url(), "weight": 1.0 }
+        ],
+        "aliases": [
+            { "alias": "v1", "target": "NemoChonk-Test" }
+        ]
+    });
+    std::fs::write(&cfg_path, serde_json::to_vec(&initial_cfg).unwrap()).unwrap();
+
+    let parsed = iris::config::IrisFileConfig::load_from_path(&cfg_path).unwrap();
+    let r2 = Router::new(
+        parsed.to_backend_specs().unwrap(),
+        RouterConfig {
+            aliases: parsed.to_model_aliases().unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let s2 = ProxyState::new(
+        r2,
+        ProxyConfig {
+            metrics_interval: Duration::ZERO,
+            admin_token: Some("test-bearer-secret".to_owned()),
+            config_path: Some(cfg_path.clone()),
+            ..Default::default()
+        },
+    );
+    s2.poll_all_once(true).await;
+
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+    let srv2 = tokio::spawn(async move {
+        let _ = serve(l2, s2, async move {
+            let _ = rx2.await;
+        })
+        .await;
+    });
+
+    // Missing or wrong bearer token -> 401 with WWW-Authenticate: Bearer.
+    let unauth = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr2}/admin/reload"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth.headers().get(WWW_AUTHENTICATE).unwrap(), "Bearer");
+
+    let wrong = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr2}/admin/reload"))
+                .header(AUTHORIZATION, "Bearer wrong-token")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+    // Duplicate Authorization headers must be rejected (401).
+    let dup_auth = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr2}/admin/reload"))
+                .header(AUTHORIZATION, "Bearer test-bearer-secret")
+                .header(AUTHORIZATION, "Bearer other")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_auth.status(), StatusCode::UNAUTHORIZED);
+
+    // Update JSON file with new weights + new alias + unhealthy_threshold and POST /admin/reload
+    // using case-insensitive RFC 9110 `bearer` scheme!
+    let updated_cfg = serde_json::json!({
+        "policy": "prefix",
+        "max_prefix_imbalance": 3,
+        "unhealthy_threshold": 5,
+        "backends": [
+            { "id": "pair-a", "url": b0.url(), "weight": 5.0 },
+            { "id": "pair-b", "url": b1.url(), "weight": 1.0 }
+        ],
+        "aliases": [
+            { "alias": "v2", "targets": ["NemoChonk-Test"] }
+        ]
+    });
+    std::fs::write(&cfg_path, serde_json::to_vec(&updated_cfg).unwrap()).unwrap();
+
+    let ok_reload = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr2}/admin/reload"))
+                .header(AUTHORIZATION, "bearer test-bearer-secret")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_reload.status(), StatusCode::OK);
+
+    let st = client
+        .get(format!("http://{addr2}/status").parse().unwrap())
+        .await
+        .unwrap();
+    let st_json: serde_json::Value =
+        serde_json::from_slice(&st.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(st_json["policy"], "prefix");
+    assert_eq!(st_json["backends"][0]["weight"], 5.0);
+    assert_eq!(st_json["aliases"][0]["alias"], "v2");
+
+    // Broken JSON on reload -> 422 and previous config stays intact!
+    std::fs::write(&cfg_path, b"{not valid json").unwrap();
+    let bad_reload = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr2}/admin/reload"))
+                .header(AUTHORIZATION, "Bearer test-bearer-secret")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_reload.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let _ = tx2.send(());
+    let _ = srv2.await;
+    b0.stop();
+    b1.stop();
+}
+
+#[tokio::test]
+async fn integration_force_shutdown_and_shutdown_timeout_bound_stuck_streams() {
+    let b0 = MockBackend::start("pair-a", 16, 0).await;
+    b0.use_gates.store(true, Ordering::Release);
+
+    // Case 1: Second shutdown signal (`force_shutdown`) aborts drain immediately during stuck SSE.
+    let specs = vec![parse_backend_spec(&format!("pair-a={}", b0.url()), 0).unwrap()];
+    let router = Router::new(specs.clone(), RouterConfig::default()).unwrap();
+    let state = ProxyState::new(
+        router,
+        ProxyConfig {
+            metrics_interval: Duration::ZERO,
+            shutdown_timeout: Duration::from_secs(30),
+            ..Default::default()
+        },
+    );
+    state.poll_all_once(true).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+    let (force_tx, force_rx) = tokio::sync::oneshot::channel::<()>();
+    let state_srv = Arc::clone(&state);
+    let srv = tokio::spawn(async move {
+        serve_with_admin(
+            listener,
+            None,
+            state_srv,
+            async move {
+                let _ = shut_rx.await;
+            },
+            async move {
+                let _ = force_rx.await;
+            },
+        )
+        .await
+    });
+
+    let client = test_client();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "NemoChonk-Test",
+        "stream": true,
+        "prompt": "Stuck stream"
+    }))
+    .unwrap();
+    let _open_resp = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(body.clone())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let _ = shut_tx.send(());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !state.is_shutting_down() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!srv.is_finished());
+    let _ = force_tx.send(());
+    let res = tokio::time::timeout(Duration::from_secs(2), srv)
+        .await
+        .expect("force_shutdown must abort 30s drain immediately")
+        .unwrap();
+    assert!(res.is_ok());
+
+    // Case 2: Short `shutdown_timeout` exits cleanly even when a stream never finishes.
+    let router2 = Router::new(specs, RouterConfig::default()).unwrap();
+    let state2 = ProxyState::new(
+        router2,
+        ProxyConfig {
+            metrics_interval: Duration::ZERO,
+            shutdown_timeout: Duration::from_millis(80),
+            ..Default::default()
+        },
+    );
+    state2.poll_all_once(true).await;
+
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let (shut2_tx, shut2_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv2 = tokio::spawn(async move {
+        serve(l2, state2, async move {
+            let _ = shut2_rx.await;
+        })
+        .await
+    });
+    let _open_resp2 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr2}/v1/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = shut2_tx.send(());
+    let res2 = tokio::time::timeout(Duration::from_secs(2), srv2)
+        .await
+        .expect("short shutdown_timeout must bound stuck stream")
+        .unwrap();
+    assert!(res2.is_ok());
+
+    b0.stop();
 }

@@ -1,13 +1,17 @@
 use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
+use iris::config::{IrisFileConfig, ReloadFallbacks, load_admin_token_file};
 use iris::metrics::{
     AtomicTelemetry, FlareMetrics, HealthState, aggregate_json_metrics,
     aggregate_prometheus_metrics, parse_flare_metrics,
 };
 use iris::prefix::{BLOCK_BYTES, PrefixIndex, extract_request_prefix};
+use iris::proxy::{ProxyConfig, constant_time_eq, validate_admin_bind};
 use iris::router::{
-    BackendSpec, RouteReason, Router, RouterConfig, RoutingPolicy, parse_backend_spec,
-    parse_model_alias, rewrite_alias_request,
+    BackendReloadSpec, BackendSpec, RouteReason, Router, RouterConfig, RouterReload, RoutingPolicy,
+    parse_backend_spec, parse_model_alias, rewrite_alias_request,
 };
 
 fn two_specs() -> Vec<BackendSpec> {
@@ -2051,4 +2055,468 @@ fn scheduler_external_load_baseline_balances_concurrent_burst_across_peers() {
     for l in leases {
         l.mark_completed();
     }
+}
+
+// ---------------------------------------------------------------------------
+// v0.4.0: Drain/undrain, rolling TTFT ring, instant tok/s, JSON config reload, admin security
+// ---------------------------------------------------------------------------
+
+#[test]
+fn drain_and_undrain_preserves_health_and_prefix_unless_cleared() {
+    let s0 = parse_backend_spec("pair-a=http://127.0.0.1:9001,weight=5", 0).unwrap();
+    let s1 = parse_backend_spec("pair-b=http://127.0.0.1:9002,weight=1,draining=true", 1).unwrap();
+    assert!(!s0.draining);
+    assert!(s1.draining);
+    assert!(parse_backend_spec("bad/id=http://127.0.0.1:9003", 2).is_err());
+    assert!(parse_backend_spec("pair-c=http://127.0.0.1:9003,draining=maybe", 2).is_err());
+
+    let router = Router::new(vec![s0, s1], RouterConfig::default()).unwrap();
+    assert_eq!(router.healthy_count(), 1);
+    assert_eq!(router.draining_count(), 1);
+
+    // Undrain pair-b so both are active, warm prefix on pair-a.
+    let undrained = router.set_backend_draining("pair-b", false, false).unwrap();
+    assert!(!undrained.draining);
+    assert_eq!(undrained.healthy_backends, 2);
+
+    let req = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "prompt": "D".repeat(600)
+        }))
+        .unwrap(),
+    );
+    let l0 = router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(l0.backend_idx(), 0);
+    l0.mark_first_byte();
+    l0.mark_completed();
+    drop(l0);
+
+    // Drain pair-a: new traffic skips pair-a even with warm prefix; health scrapes do NOT undrain it!
+    let drained = router.set_backend_draining("pair-a", true, false).unwrap();
+    assert!(drained.draining);
+    assert_eq!(drained.healthy_backends, 1);
+    assert_eq!(drained.draining_backends, 1);
+
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics(&FlareMetrics {
+            scraped: true,
+            active_requests: 0,
+            free_request_slots: 16,
+            ..Default::default()
+        });
+    assert!(router.backends()[0].is_draining());
+    assert_eq!(
+        router.backends()[0].telemetry.health(),
+        HealthState::Healthy
+    );
+
+    let l1 = router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(l1.backend_idx(), 1);
+    l1.mark_first_byte();
+    l1.mark_completed();
+    drop(l1);
+
+    // Draining both leaves zero routable backends (never falls back to draining nodes).
+    router.set_backend_draining("pair-b", true, false).unwrap();
+    assert_eq!(router.healthy_count(), 0);
+    assert!(router.acquire(Some(req.clone()), 0).is_none());
+
+    // Undrain pair-a without clearing prefix -> warm prefix still matches pair-a!
+    router.set_backend_draining("pair-a", false, false).unwrap();
+    let l2 = router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(l2.backend_idx(), 0);
+    assert_eq!(l2.reason(), RouteReason::PrefixHit);
+    l2.mark_completed();
+    drop(l2);
+
+    // Drain with clear_prefix=true clears only pair-a's prefix bits while preserving pair-b's!
+    let cleared = router.set_backend_draining("pair-a", true, true).unwrap();
+    assert!(cleared.prefix_cleared);
+    let matches = router.prefix_index().match_backends(&req, 2);
+    assert_eq!(matches[0].matched_blocks, 0);
+    assert!(matches[1].matched_blocks > 0);
+    assert!(router.set_backend_draining("no-such", true, false).is_err());
+}
+
+#[test]
+fn ttft_rolling_ring_quantiles_and_wraparound() {
+    let router = Router::new(two_specs(), RouterConfig::default()).unwrap();
+    let empty = router.ttft_summary();
+    assert_eq!(empty.count, 0);
+    assert_eq!(empty.window_samples, 0);
+    assert_eq!(empty.p50_ms, 0.0);
+
+    // Insert 44 huge startup spikes (5000 ms) followed by 256 fast recent samples (10..=265 ms).
+    // After wraparound, the rolling 256-sample window must reflect ONLY the recent 256 samples.
+    for _ in 0..44 {
+        router.observe_ttft(Duration::from_millis(5_000));
+    }
+    for ms in 10u64..=265u64 {
+        router.observe_ttft(Duration::from_millis(ms));
+    }
+
+    let summary = router.ttft_summary();
+    assert_eq!(summary.count, 300);
+    assert_eq!(summary.window_samples, 256);
+    assert!(
+        (summary.p50_ms - 137.5).abs() < 0.2,
+        "got p50={}",
+        summary.p50_ms
+    );
+    assert!(
+        (summary.p95_ms - 252.3).abs() < 0.3,
+        "got p95={}",
+        summary.p95_ms
+    );
+    assert!(
+        (summary.avg_ms - 137.5).abs() < 0.2,
+        "got avg={}",
+        summary.avg_ms
+    );
+
+    let status = router.status_json();
+    assert_eq!(status["ttft"]["count"], 300);
+    assert_eq!(status["ttft"]["window_samples"], 256);
+    assert!((status["ttft"]["p50_ms"].as_f64().unwrap() - summary.p50_ms).abs() < 1e-6);
+}
+
+#[test]
+fn instant_token_rates_ewma_decay_and_counter_reset_safety() {
+    let prom = "\
+flare_active_requests 2
+flare_generated_tokens_total 1000
+flare_prefill_tokens_total 4000
+flare_generated_tokens_last_minute 600
+flare_first_response_median_seconds 0.145
+flare_first_response_samples 12
+";
+    let m1 = parse_flare_metrics(prom);
+    assert_eq!(m1.generated_tokens_total, 1000);
+    assert_eq!(m1.prefill_tokens_total, 4000);
+    assert!((m1.first_response_median_seconds - 0.145).abs() < 1e-6);
+    assert_eq!(m1.first_response_samples, 12);
+
+    let telem = AtomicTelemetry::new();
+    let t0 = Instant::now();
+    telem.update_flare_metrics_with_baseline_at(&m1, 0, t0);
+    assert_eq!(telem.snapshot().decode_tok_per_sec, 0.0);
+
+    // 0.5s later: +500 decode tokens (1000 tok/s) and +2000 prefill tokens (4000 tok/s).
+    let mut m2 = m1.clone();
+    m2.generated_tokens_total = 1500;
+    m2.prefill_tokens_total = 6000;
+    telem.update_flare_metrics_with_baseline_at(&m2, 0, t0 + Duration::from_millis(500));
+    let s2 = telem.snapshot();
+    assert!((s2.decode_tok_per_sec - 1000.0).abs() < 1.0);
+    assert!((s2.prefill_tok_per_sec - 4000.0).abs() < 1.0);
+
+    // Idle scrape 1s later decays smoothly.
+    telem.update_flare_metrics_with_baseline_at(&m2, 0, t0 + Duration::from_millis(1500));
+    let s3 = telem.snapshot();
+    assert!(s3.decode_tok_per_sec < s2.decode_tok_per_sec);
+    assert!(s3.decode_tok_per_sec > 200.0);
+
+    // Backend restart counter reset (generated drops from 1500 -> 50): must reset to 0.0 cleanly!
+    let mut m_reset = m2.clone();
+    m_reset.generated_tokens_total = 50;
+    m_reset.prefill_tokens_total = 100;
+    telem.update_flare_metrics_with_baseline_at(&m_reset, 0, t0 + Duration::from_millis(2000));
+    let s4 = telem.snapshot();
+    assert_eq!(s4.decode_tok_per_sec, 0.0);
+    assert_eq!(s4.prefill_tok_per_sec, 0.0);
+
+    // Marking unhealthy clears live rates immediately.
+    m_reset.generated_tokens_total = 550;
+    telem.update_flare_metrics_with_baseline_at(&m_reset, 0, t0 + Duration::from_millis(2500));
+    assert!(telem.snapshot().decode_tok_per_sec > 500.0);
+    telem.mark_unhealthy_now();
+    assert_eq!(telem.snapshot().decode_tok_per_sec, 0.0);
+}
+
+#[test]
+fn json_config_validation_and_tier1_live_reload_preserves_lru_and_drain() {
+    let valid_json = r#"{
+        "listen": "127.0.0.1:8055",
+        "admin_listen": "127.0.0.1:9055",
+        "policy": "soft-pd",
+        "shared_selene": true,
+        "max_prefix_imbalance": 1,
+        "prefill_busy_threshold": 8192,
+        "backends": [
+            { "id": "fast-0", "url": "http://127.0.0.1:9001/", "weight": 5.0 },
+            { "id": "bulk-0", "url": "http://127.0.0.1:9002", "weight": 1.0 }
+        ],
+        "aliases": [
+            {
+                "alias": "unified",
+                "targets": ["Model-Fast", "Model-Bulk"],
+                "core_parameters": { "enable_thinking": true }
+            },
+            {
+                "alias": "single",
+                "target": "Model-Fast"
+            }
+        ]
+    }"#;
+    let parsed = IrisFileConfig::from_json_str(valid_json).expect("valid JSON config must parse");
+    let specs = parsed.to_backend_specs().unwrap();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].url, "http://127.0.0.1:9001");
+    assert_eq!(specs[0].weight, 5.0);
+    let aliases = parsed.to_model_aliases().unwrap();
+    assert_eq!(aliases.len(), 2);
+    assert_eq!(aliases[0].target_models, vec!["Model-Fast", "Model-Bulk"]);
+    assert_eq!(aliases[1].target_model, "Model-Fast");
+
+    // Reject unknown fields, both target+targets, and invalid weights.
+    assert!(IrisFileConfig::from_json_str(r#"{"unknown_field": 1}"#).is_err());
+    assert!(
+        IrisFileConfig::from_json_str(
+            r#"{"backends":[{"url":"http://127.0.0.1:9001"}],"aliases":[{"alias":"a","target":"X","targets":["Y"]}]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        IrisFileConfig::from_json_str(
+            r#"{"backends":[{"id":"bad/id","url":"http://127.0.0.1:9001"}]}"#
+        )
+        .is_err()
+    );
+
+    // Build router, warm LRU, manually drain bulk-0, then live-reload weights + policy + aliases.
+    let router = Router::new(
+        specs,
+        RouterConfig {
+            policy: RoutingPolicy::SoftPd,
+            shared_selene: true,
+            prefill_busy_threshold: 8192,
+            max_prefix_imbalance: Some(1),
+            aliases,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let req = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "Model-Fast",
+            "prompt": "R".repeat(600)
+        }))
+        .unwrap(),
+    );
+    let l = router.acquire(Some(req), 0).unwrap();
+    l.mark_first_byte();
+    l.mark_completed();
+    drop(l);
+    let lru_before = router.prefix_index().len();
+    assert!(lru_before > 0);
+
+    router.set_backend_draining("bulk-0", true, false).unwrap();
+
+    // Reload omits `draining` on bulk-0 -> live manual drain MUST be preserved!
+    let summary = router
+        .reload(RouterReload {
+            policy: RoutingPolicy::Prefix,
+            shared_selene: false,
+            prefill_busy_threshold: 2048,
+            max_prefix_imbalance: Some(3),
+            unhealthy_threshold: 4,
+            aliases: vec![parse_model_alias("v2=Model-V2").unwrap()],
+            backends: vec![
+                BackendReloadSpec {
+                    id: "fast-0".to_owned(),
+                    url: "http://127.0.0.1:9001".to_owned(),
+                    weight: 2.0,
+                    draining: None,
+                },
+                BackendReloadSpec {
+                    id: "bulk-0".to_owned(),
+                    url: "http://127.0.0.1:9002".to_owned(),
+                    weight: 4.0,
+                    draining: None,
+                },
+            ],
+        })
+        .expect("Tier-1 live reload must succeed");
+    assert_eq!(summary.policy, RoutingPolicy::Prefix);
+    assert_eq!(summary.aliases_count, 1);
+    assert_eq!(router.backends()[0].weight(), 2.0);
+    assert_eq!(router.backends()[1].weight(), 4.0);
+    assert!(
+        router.backends()[1].is_draining(),
+        "omitted draining must preserve live drain state"
+    );
+    assert_eq!(
+        router.prefix_index().len(),
+        lru_before,
+        "reload must preserve warm prefix LRU"
+    );
+    assert_eq!(router.config().aliases[0].alias, "v2");
+
+    // Reject topology changes (adding backend or changing URL) without mutating live state.
+    let bad_url = router.reload(RouterReload {
+        policy: RoutingPolicy::LeastLoaded,
+        shared_selene: false,
+        prefill_busy_threshold: 1024,
+        max_prefix_imbalance: None,
+        unhealthy_threshold: 3,
+        aliases: vec![],
+        backends: vec![
+            BackendReloadSpec {
+                id: "fast-0".to_owned(),
+                url: "http://127.0.0.1:9999".to_owned(),
+                weight: 1.0,
+                draining: None,
+            },
+            BackendReloadSpec {
+                id: "bulk-0".to_owned(),
+                url: "http://127.0.0.1:9002".to_owned(),
+                weight: 1.0,
+                draining: None,
+            },
+        ],
+    });
+    assert!(bad_url.is_err());
+    assert_eq!(router.config().policy, RoutingPolicy::Prefix);
+    assert_eq!(router.backends()[0].weight(), 2.0);
+}
+
+#[test]
+fn admin_security_constant_time_eq_and_bind_validation() {
+    assert!(constant_time_eq(b"tok-1234", b"tok-1234"));
+    assert!(constant_time_eq(b"", b""));
+    assert!(!constant_time_eq(b"tok-1234", b"tok-1235"));
+    assert!(!constant_time_eq(b"tok-1234", b"tok-12345"));
+    assert!(!constant_time_eq(b"", b"a"));
+
+    let lo4: SocketAddr = "127.0.0.1:9050".parse().unwrap();
+    let lo6: SocketAddr = "[::1]:9050".parse().unwrap();
+    let any4: SocketAddr = "0.0.0.0:9050".parse().unwrap();
+    let any6: SocketAddr = "[::]:9050".parse().unwrap();
+    let mapped_lo6: SocketAddr = "[::ffff:127.0.0.1]:9050".parse().unwrap();
+    let lan4: SocketAddr = "192.0.2.10:9050".parse().unwrap();
+
+    assert!(validate_admin_bind(lo4, false).is_ok());
+    assert!(validate_admin_bind(lo6, false).is_ok());
+    assert!(validate_admin_bind(any4, false).is_err());
+    assert!(validate_admin_bind(any6, false).is_err());
+    assert!(validate_admin_bind(mapped_lo6, false).is_err());
+    assert!(validate_admin_bind(lan4, false).is_err());
+    assert!(validate_admin_bind(any4, true).is_ok());
+    assert!(validate_admin_bind(any6, true).is_ok());
+    assert!(validate_admin_bind(lan4, true).is_ok());
+
+    // ProxyConfig Debug formatting must redact admin_token!
+    let pcfg = ProxyConfig {
+        admin_token: Some("super-secret-value".to_owned()),
+        ..Default::default()
+    };
+    let dbg_str = format!("{pcfg:?}");
+    assert!(!dbg_str.contains("super-secret-value"));
+    assert!(dbg_str.contains("[REDACTED]"));
+}
+
+#[test]
+fn prefix_clear_backend_reclaims_slots_and_preserves_peer_entries() {
+    let idx = PrefixIndex::new(3);
+    let make = |ch: char| {
+        extract_request_prefix(
+            &serde_json::to_vec(&serde_json::json!({
+                "model": "m",
+                "prompt": ch.to_string().repeat(BLOCK_BYTES)
+            }))
+            .unwrap(),
+        )
+    };
+    let b1 = make('B');
+    let a1 = make('A');
+    let a2 = make('C');
+    let n1 = make('D');
+    let n2 = make('E');
+
+    // Fill capacity=3 with peer 1's older entry `b1` at tail and backend 0's newer `a1`, `a2` at head.
+    idx.record(&b1, 1);
+    idx.record(&a1, 0);
+    idx.record(&a2, 0);
+    assert_eq!(idx.len(), 3);
+
+    // Clearing backend 0 must immediately reclaim both zero-mask nodes so `len()` shrinks to 1.
+    idx.clear_backend(0);
+    assert_eq!(idx.len(), 1);
+    assert_eq!(idx.match_backends(&a1, 2)[0].matched_blocks, 0);
+    assert_eq!(idx.match_backends(&b1, 2)[1].matched_blocks, 1);
+
+    // Inserting two new entries reuses freed slots and MUST NOT evict live peer entry `b1`!
+    idx.record(&n1, 1);
+    idx.record(&n2, 1);
+    assert_eq!(idx.len(), 3);
+    assert_eq!(idx.match_backends(&b1, 2)[1].matched_blocks, 1);
+    assert_eq!(idx.match_backends(&n1, 2)[1].matched_blocks, 1);
+    assert_eq!(idx.match_backends(&n2, 2)[1].matched_blocks, 1);
+}
+
+#[test]
+fn config_validation_fallbacks_token_file_and_sub_millisecond_ttft() {
+    // Reject invalid addresses, zero bounds, bad backend IDs, and hostless URLs.
+    for bad in [
+        r#"{"listen":"not-an-addr"}"#,
+        r#"{"admin_listen":"bad:port"}"#,
+        r#"{"max_body_bytes":0}"#,
+        r#"{"connect_timeout_ms":0}"#,
+        r#"{"prefix_lru_entries":0}"#,
+        r#"{"unhealthy_threshold":0}"#,
+        r#"{"backends":[{"id":"bad?id","url":"http://127.0.0.1:9001"}]}"#,
+        r#"{"backends":[{"id":"bad id","url":"http://127.0.0.1:9001"}]}"#,
+        r#"{"backends":[{"id":"ok","url":"http://"}]}"#,
+    ] {
+        assert!(
+            IrisFileConfig::from_json_str(bad).is_err(),
+            "expected config '{bad}' to be rejected"
+        );
+    }
+
+    // Omitted Tier-1 fields in JSON preserve startup CLI fallbacks; explicit JSON fields win.
+    let minimal = IrisFileConfig::from_json_str(
+        r#"{"backends":[{"id":"b0","url":"http://127.0.0.1:9001","weight":2.0}]}"#,
+    )
+    .unwrap();
+    let fallbacks = ReloadFallbacks {
+        policy: Some(RoutingPolicy::Prefix),
+        shared_selene: true,
+        max_prefix_imbalance: Some(4),
+        prefill_busy_threshold: Some(2048),
+        unhealthy_threshold: Some(5),
+        aliases: Some(vec![parse_model_alias("cli-alias=Model-A").unwrap()]),
+    };
+    let reload = minimal.to_router_reload(&fallbacks).unwrap();
+    assert_eq!(reload.policy, RoutingPolicy::Prefix);
+    assert!(reload.shared_selene);
+    assert_eq!(reload.max_prefix_imbalance, Some(4));
+    assert_eq!(reload.prefill_busy_threshold, 2048);
+    assert_eq!(reload.unhealthy_threshold, 5);
+    assert_eq!(reload.aliases.len(), 1);
+    assert_eq!(reload.aliases[0].alias, "cli-alias");
+
+    // Token file loader trims whitespace and rejects empty files.
+    let tok_path = std::env::temp_dir().join(format!("iris-tok-test-{}.txt", std::process::id()));
+    std::fs::write(&tok_path, "  my-secret-token\r\n").unwrap();
+    assert_eq!(load_admin_token_file(&tok_path).unwrap(), "my-secret-token");
+    std::fs::write(&tok_path, "   \n").unwrap();
+    assert!(load_admin_token_file(&tok_path).is_err());
+    let _ = std::fs::remove_file(&tok_path);
+
+    // Sub-50us TTFT still reports 0.1ms (never 0.0 / "—") once window_samples > 0.
+    let router = Router::new(two_specs(), RouterConfig::default()).unwrap();
+    router.observe_ttft(Duration::from_micros(20));
+    let summary = router.ttft_summary();
+    assert_eq!(summary.window_samples, 1);
+    assert_eq!(summary.p50_ms, 0.1);
+    assert_eq!(summary.p95_ms, 0.1);
+    assert_eq!(
+        router
+            .unhealthy_threshold_atomic()
+            .load(std::sync::atomic::Ordering::Acquire),
+        3
+    );
 }

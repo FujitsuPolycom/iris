@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::Request;
@@ -56,7 +56,11 @@ pub struct FlareMetrics {
     pub reserved_kv_pages: u64,
     pub sleeping: bool,
     pub preemptions_total: u64,
+    pub generated_tokens_total: u64,
+    pub prefill_tokens_total: u64,
     pub generated_tokens_last_minute: u64,
+    pub first_response_median_seconds: f64,
+    pub first_response_samples: u64,
     pub cache_hits_total: u64,
     pub cache_lookups_total: u64,
     pub cache_reused_tokens_total: u64,
@@ -137,9 +141,25 @@ pub fn parse_flare_metrics(body: &str) -> FlareMetrics {
                 m.scraped = true;
                 m.preemptions_total = float_to_u64(val);
             }
+            "flare_generated_tokens_total" => {
+                m.scraped = true;
+                m.generated_tokens_total = float_to_u64(val);
+            }
+            "flare_prefill_tokens_total" => {
+                m.scraped = true;
+                m.prefill_tokens_total = float_to_u64(val);
+            }
             "flare_generated_tokens_last_minute" => {
                 m.scraped = true;
                 m.generated_tokens_last_minute = float_to_u64(val);
+            }
+            "flare_first_response_median_seconds" => {
+                m.scraped = true;
+                m.first_response_median_seconds = if val > 0.0 { val } else { 0.0 };
+            }
+            "flare_first_response_samples" => {
+                m.scraped = true;
+                m.first_response_samples = float_to_u64(val);
             }
             "flare_cache_hits_total" => {
                 m.scraped = true;
@@ -352,6 +372,15 @@ fn resolve_family<'a>(metric_name: &'a str, compound_families: &HashSet<String>)
 /// integer precision for integer counters/gauges, strips any upstream router-owned metrics,
 /// and applies exact Flare semantic aggregation rules.
 pub fn aggregate_prometheus_metrics(samples: &[(&str, &str)]) -> String {
+    aggregate_prometheus_metrics_with_healthy_count(samples, samples.len())
+}
+
+/// Variant of [`aggregate_prometheus_metrics`] allowing the caller to supply the exact
+/// routable healthy backend count (excluding draining nodes) for `flare_proxy_healthy_backends`.
+pub fn aggregate_prometheus_metrics_with_healthy_count(
+    samples: &[(&str, &str)],
+    healthy_backends: usize,
+) -> String {
     let mut helps: HashMap<String, String> = HashMap::new();
     let mut types: HashMap<String, String> = HashMap::new();
     let mut compound_families: HashSet<String> = HashSet::new();
@@ -595,9 +624,9 @@ pub fn aggregate_prometheus_metrics(samples: &[(&str, &str)]) -> String {
         }
     }
 
-    out.push_str("# HELP flare_proxy_healthy_backends Number of healthy backends aggregated into this metrics scrape.\n");
+    out.push_str("# HELP flare_proxy_healthy_backends Number of routable healthy backends (excluding draining/sleeping/unhealthy).\n");
     out.push_str("# TYPE flare_proxy_healthy_backends gauge\n");
-    let _ = writeln!(out, "flare_proxy_healthy_backends {n}");
+    let _ = writeln!(out, "flare_proxy_healthy_backends {healthy_backends}");
 
     out
 }
@@ -668,11 +697,20 @@ fn merge_json_value(existing: serde_json::Value, incoming: serde_json::Value) ->
 
 /// Generic drop-in aggregator for native Flare `GET /metrics?format=json` payloads.
 pub fn aggregate_json_metrics(payloads: &[serde_json::Value]) -> serde_json::Value {
+    aggregate_json_metrics_with_healthy_count(payloads, payloads.len())
+}
+
+/// Variant of [`aggregate_json_metrics`] allowing the caller to supply the exact routable
+/// healthy backend count (excluding draining nodes) for `proxy_healthy_backends`.
+pub fn aggregate_json_metrics_with_healthy_count(
+    payloads: &[serde_json::Value],
+    healthy_backends: usize,
+) -> serde_json::Value {
     let mut out = serde_json::Map::new();
     if payloads.is_empty() {
         out.insert(
             "proxy_healthy_backends".to_owned(),
-            serde_json::Value::from(0usize),
+            serde_json::Value::from(healthy_backends),
         );
         return serde_json::Value::Object(out);
     }
@@ -796,7 +834,7 @@ pub fn aggregate_json_metrics(payloads: &[serde_json::Value]) -> serde_json::Val
 
     out.insert(
         "proxy_healthy_backends".to_owned(),
-        serde_json::Value::from(payloads.len()),
+        serde_json::Value::from(healthy_backends),
     );
     serde_json::Value::Object(out)
 }
@@ -831,7 +869,77 @@ pub struct TelemetrySnapshot {
     pub completions_total: u64,
     pub scrape_completions_baseline: u64,
     pub external_active_requests: u64,
+    pub decode_tok_per_sec: f64,
+    pub prefill_tok_per_sec: f64,
     pub flare: FlareMetrics,
+}
+
+/// Monotonic EWMA token-rate tracker updated exclusively on background scrape ticks.
+#[derive(Default)]
+struct TokenRateState {
+    last_at: Option<Instant>,
+    last_generated_total: u64,
+    last_prefill_total: u64,
+    ewma_decode_tps: f64,
+    ewma_prefill_tps: f64,
+}
+
+impl TokenRateState {
+    fn update(
+        &mut self,
+        generated_total: u64,
+        prefill_total: u64,
+        now: Instant,
+    ) -> Option<(f64, f64)> {
+        const MIN_DT_SECS: f64 = 0.05;
+        const EWMA_TAU_SECS: f64 = 1.0;
+
+        let Some(prev_at) = self.last_at else {
+            self.last_at = Some(now);
+            self.last_generated_total = generated_total;
+            self.last_prefill_total = prefill_total;
+            return None;
+        };
+        let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+        if !dt.is_finite() || dt < MIN_DT_SECS {
+            return None;
+        }
+        let alpha = 1.0 - (-dt / EWMA_TAU_SECS).exp();
+        let next_decode = match generated_total.checked_sub(self.last_generated_total) {
+            Some(delta) => {
+                let inst = delta as f64 / dt;
+                let blended = if self.ewma_decode_tps == 0.0 && inst > 0.0 {
+                    inst
+                } else {
+                    self.ewma_decode_tps + alpha * (inst - self.ewma_decode_tps)
+                };
+                if blended < 0.1 { 0.0 } else { blended }
+            }
+            None => 0.0,
+        };
+        let next_prefill = match prefill_total.checked_sub(self.last_prefill_total) {
+            Some(delta) => {
+                let inst = delta as f64 / dt;
+                let blended = if self.ewma_prefill_tps == 0.0 && inst > 0.0 {
+                    inst
+                } else {
+                    self.ewma_prefill_tps + alpha * (inst - self.ewma_prefill_tps)
+                };
+                if blended < 0.1 { 0.0 } else { blended }
+            }
+            None => 0.0,
+        };
+        self.last_at = Some(now);
+        self.last_generated_total = generated_total;
+        self.last_prefill_total = prefill_total;
+        self.ewma_decode_tps = next_decode;
+        self.ewma_prefill_tps = next_prefill;
+        Some((next_decode, next_prefill))
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Wait-free atomic telemetry store per backend.
@@ -860,13 +968,20 @@ pub struct AtomicTelemetry {
     sleeping: AtomicBool,
     preemptions_total: AtomicU64,
     recent_preemptions: AtomicU64,
+    generated_tokens_total: AtomicU64,
+    prefill_tokens_total: AtomicU64,
     generated_tokens_last_minute: AtomicU64,
+    first_response_median_seconds_bits: AtomicU64,
+    first_response_samples: AtomicU64,
+    decode_tok_per_sec_bits: AtomicU64,
+    prefill_tok_per_sec_bits: AtomicU64,
     cache_hits_total: AtomicU64,
     cache_lookups_total: AtomicU64,
     cache_reused_tokens_total: AtomicU64,
     host_cache_inbound_waiting: AtomicU64,
     host_cache_pool_refusal_drops_total: AtomicU64,
     recent_host_cache_refusals: AtomicU64,
+    rate_state: Mutex<TokenRateState>,
     models: RwLock<ModelsCache>,
     raw_prometheus: RwLock<Option<String>>,
 }
@@ -904,13 +1019,20 @@ impl AtomicTelemetry {
             sleeping: AtomicBool::new(false),
             preemptions_total: AtomicU64::new(0),
             recent_preemptions: AtomicU64::new(0),
+            generated_tokens_total: AtomicU64::new(0),
+            prefill_tokens_total: AtomicU64::new(0),
             generated_tokens_last_minute: AtomicU64::new(0),
+            first_response_median_seconds_bits: AtomicU64::new(0.0f64.to_bits()),
+            first_response_samples: AtomicU64::new(0),
+            decode_tok_per_sec_bits: AtomicU64::new(0.0f64.to_bits()),
+            prefill_tok_per_sec_bits: AtomicU64::new(0.0f64.to_bits()),
             cache_hits_total: AtomicU64::new(0),
             cache_lookups_total: AtomicU64::new(0),
             cache_reused_tokens_total: AtomicU64::new(0),
             host_cache_inbound_waiting: AtomicU64::new(0),
             host_cache_pool_refusal_drops_total: AtomicU64::new(0),
             recent_host_cache_refusals: AtomicU64::new(0),
+            rate_state: Mutex::new(TokenRateState::default()),
             models: RwLock::new(ModelsCache::default()),
             raw_prometheus: RwLock::new(None),
         }
@@ -922,6 +1044,9 @@ impl AtomicTelemetry {
     }
 
     pub fn set_health(&self, state: HealthState) {
+        if state == HealthState::Unhealthy {
+            self.clear_token_rates();
+        }
         self.health.store(state as u8, Ordering::Release);
         if state != HealthState::Unhealthy {
             self.consecutive_failures.store(0, Ordering::Release);
@@ -956,6 +1081,17 @@ impl AtomicTelemetry {
         &self,
         m: &FlareMetrics,
         scrape_completions_baseline: u64,
+    ) -> bool {
+        self.update_flare_metrics_with_baseline_at(m, scrape_completions_baseline, Instant::now())
+    }
+
+    /// Deterministic timestamp variant of [`Self::update_flare_metrics_with_baseline`] for
+    /// monotonic instant token-rate tracking and unit testing.
+    pub fn update_flare_metrics_with_baseline_at(
+        &self,
+        m: &FlareMetrics,
+        scrape_completions_baseline: u64,
+        now: Instant,
     ) -> bool {
         let prev_preempt = self
             .preemptions_total
@@ -999,8 +1135,29 @@ impl AtomicTelemetry {
         self.reserved_kv_pages
             .store(m.reserved_kv_pages, Ordering::Release);
         self.sleeping.store(m.sleeping, Ordering::Release);
+        self.generated_tokens_total
+            .store(m.generated_tokens_total, Ordering::Release);
+        self.prefill_tokens_total
+            .store(m.prefill_tokens_total, Ordering::Release);
         self.generated_tokens_last_minute
             .store(m.generated_tokens_last_minute, Ordering::Release);
+        self.first_response_median_seconds_bits.store(
+            clean_f64(m.first_response_median_seconds).to_bits(),
+            Ordering::Release,
+        );
+        self.first_response_samples
+            .store(m.first_response_samples, Ordering::Release);
+        {
+            let mut rate_guard = self.rate_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((decode_tps, prefill_tps)) =
+                rate_guard.update(m.generated_tokens_total, m.prefill_tokens_total, now)
+            {
+                self.decode_tok_per_sec_bits
+                    .store(clean_f64(decode_tps).to_bits(), Ordering::Release);
+                self.prefill_tok_per_sec_bits
+                    .store(clean_f64(prefill_tps).to_bits(), Ordering::Release);
+            }
+        }
         self.cache_hits_total
             .store(m.cache_hits_total, Ordering::Release);
         self.cache_lookups_total
@@ -1034,6 +1191,7 @@ impl AtomicTelemetry {
 
     /// Mark a generic OpenAI backend (without `/metrics`) healthy after a successful probe.
     pub fn mark_generic_healthy(&self) -> bool {
+        self.clear_token_rates();
         self.scraped.store(false, Ordering::Release);
         self.sleeping.store(false, Ordering::Release);
         self.last_scrape_unix_ms
@@ -1050,6 +1208,7 @@ impl AtomicTelemetry {
     pub fn record_poll_failure(&self, threshold: u32) -> bool {
         let fails = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
         if fails >= threshold.max(1) {
+            self.clear_token_rates();
             let prev = HealthState::from_u8(
                 self.health
                     .swap(HealthState::Unhealthy as u8, Ordering::AcqRel),
@@ -1061,8 +1220,18 @@ impl AtomicTelemetry {
 
     /// Immediately mark backend unhealthy on a live upstream connection failure.
     pub fn mark_unhealthy_now(&self) {
+        self.clear_token_rates();
         self.health
             .store(HealthState::Unhealthy as u8, Ordering::Release);
+    }
+
+    fn clear_token_rates(&self) {
+        let mut rate_guard = self.rate_state.lock().unwrap_or_else(|e| e.into_inner());
+        rate_guard.reset();
+        self.decode_tok_per_sec_bits
+            .store(0.0f64.to_bits(), Ordering::Release);
+        self.prefill_tok_per_sec_bits
+            .store(0.0f64.to_bits(), Ordering::Release);
     }
 
     /// Update cached `/v1/models` payload and auto-detect `flare.max_concurrency`.
@@ -1135,6 +1304,12 @@ impl AtomicTelemetry {
             completions_total,
             scrape_completions_baseline,
             external_active_requests: self.external_active_requests.load(Ordering::Acquire),
+            decode_tok_per_sec: f64::from_bits(
+                self.decode_tok_per_sec_bits.load(Ordering::Acquire),
+            ),
+            prefill_tok_per_sec: f64::from_bits(
+                self.prefill_tok_per_sec_bits.load(Ordering::Acquire),
+            ),
             flare: FlareMetrics {
                 scraped: self.scraped.load(Ordering::Acquire),
                 active_requests: self.active_requests.load(Ordering::Acquire),
@@ -1153,9 +1328,16 @@ impl AtomicTelemetry {
                 reserved_kv_pages: self.reserved_kv_pages.load(Ordering::Acquire),
                 sleeping: self.sleeping.load(Ordering::Acquire),
                 preemptions_total: self.preemptions_total.load(Ordering::Acquire),
+                generated_tokens_total: self.generated_tokens_total.load(Ordering::Acquire),
+                prefill_tokens_total: self.prefill_tokens_total.load(Ordering::Acquire),
                 generated_tokens_last_minute: self
                     .generated_tokens_last_minute
                     .load(Ordering::Acquire),
+                first_response_median_seconds: f64::from_bits(
+                    self.first_response_median_seconds_bits
+                        .load(Ordering::Acquire),
+                ),
+                first_response_samples: self.first_response_samples.load(Ordering::Acquire),
                 cache_hits_total: self.cache_hits_total.load(Ordering::Acquire),
                 cache_lookups_total: self.cache_lookups_total.load(Ordering::Acquire),
                 cache_reused_tokens_total: self.cache_reused_tokens_total.load(Ordering::Acquire),
@@ -1270,12 +1452,27 @@ async fn http_get_bytes(
     Some((status, collected.to_bytes()))
 }
 
-/// Spawn one background scraper task per backend.
+/// Spawn one background scraper task per backend with a static `unhealthy_threshold`.
 pub fn spawn_scrapers(
     client: HttpClient,
     backends: Vec<Arc<BackendNode>>,
     interval: Duration,
     unhealthy_threshold: u32,
+) -> Vec<JoinHandle<()>> {
+    spawn_scrapers_live(
+        client,
+        backends,
+        interval,
+        Arc::new(AtomicU32::new(unhealthy_threshold)),
+    )
+}
+
+/// Spawn one background scraper task per backend reading a live-reloadable `unhealthy_threshold`.
+pub fn spawn_scrapers_live(
+    client: HttpClient,
+    backends: Vec<Arc<BackendNode>>,
+    interval: Duration,
+    unhealthy_threshold: Arc<AtomicU32>,
 ) -> Vec<JoinHandle<()>> {
     if interval.is_zero() {
         return Vec::new();
@@ -1287,10 +1484,11 @@ pub fn spawn_scrapers(
         .into_iter()
         .map(|backend| {
             let client = client.clone();
+            let threshold = Arc::clone(&unhealthy_threshold);
             tokio::spawn(async move {
                 // Initial immediate poll with `/v1/models`.
-                poll_backend_once(&client, &backend, true, unhealthy_threshold, probe_timeout)
-                    .await;
+                let thr = threshold.load(Ordering::Acquire);
+                poll_backend_once(&client, &backend, true, thr, probe_timeout).await;
                 let mut ticker = tokio::time::interval(interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 ticker.tick().await; // consume immediate first tick
@@ -1299,14 +1497,8 @@ pub fn spawn_scrapers(
                     ticker.tick().await;
                     tick_count = tick_count.wrapping_add(1);
                     let fetch_models = tick_count.is_multiple_of(models_every_ticks);
-                    poll_backend_once(
-                        &client,
-                        &backend,
-                        fetch_models,
-                        unhealthy_threshold,
-                        probe_timeout,
-                    )
-                    .await;
+                    let thr = threshold.load(Ordering::Acquire);
+                    poll_backend_once(&client, &backend, fetch_models, thr, probe_timeout).await;
                 }
             })
         })
