@@ -111,7 +111,7 @@ Backends on the CLI may be specified as `http://host:port[,weight=W][,draining=t
 
 ## Live Dashboard (`iris top`)
 
-Built into the default `tui` feature (enabled by default; disable with `--no-default-features` for the lean 11-crate server-only build), `iris top` renders a live, colorful Iris Prism terminal dashboard polling `GET /status` over the existing `hyper` HTTP/1.1 client (no TLS/reqwest bloat, compatible with `v0.1.0` through `v0.4.0+` routers):
+Built into the default `tui` feature (enabled by default; disable with `--no-default-features` for the lean 11-crate server-only build), `iris top` renders a live, colorful Iris Prism terminal dashboard polling `GET /status` over the existing `hyper` HTTP/1.1 client (no TLS/reqwest bloat, compatible with `v0.1.0` through `v0.5.0+` routers):
 
 ```bash
 # Single cluster (defaults to http://127.0.0.1:8052, 250 ms refresh)
@@ -139,6 +139,14 @@ iris top http://192.0.2.10:8055 --once --no-color
 | `r` | Reset 60-sample activity sparkline history for the active cluster |
 | `+` / `=` · `-` | Speed up (toward `100 ms`) or slow down (toward `5000 ms`) refresh rate |
 | `f` · `s` | Toggle compact vs. wide backend table (`f`); cycle sort order (`order`/`load`/`weight`/`id`) (`s`) |
+
+## Prebuilt Binaries
+
+Tagged releases (`v*`) publish verified prebuilt archives and `SHA256SUMS.txt` on [GitHub Releases](https://github.com/FujitsuPolycom/iris/releases) for:
+- `x86_64-unknown-linux-gnu` (full TUI + `-headless` 11-crate server build, Ubuntu 24.04 / GLIBC 2.39+)
+- `aarch64-unknown-linux-gnu` (full TUI + `-headless` 11-crate server build for GB10 / ARM64 Linux)
+- `x86_64-pc-windows-msvc` (`iris.exe` with `iris top` TUI)
+- `aarch64-apple-darwin` (Apple Silicon macOS with `iris top` TUI)
 
 ## Build & Test
 
