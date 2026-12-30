@@ -1,0 +1,1062 @@
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
+
+use bytes::Bytes;
+use clap::ValueEnum;
+use serde::Serialize;
+
+use crate::metrics::{AtomicTelemetry, HealthState, TelemetrySnapshot};
+use crate::prefix::{MAX_BACKENDS, PrefixAnalysis, PrefixIndex, PrefixMatch};
+
+/// Routing policy selected via `--policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoutingPolicy {
+    /// Prefix-sticky routing with Soft-PD prefill-isolation steering.
+    SoftPd,
+    /// Prefix-sticky routing without Soft-PD prefill isolation.
+    Prefix,
+    /// Pure least-loaded / queue-aware routing.
+    LeastLoaded,
+}
+
+impl RoutingPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SoftPd => "soft-pd",
+            Self::Prefix => "prefix",
+            Self::LeastLoaded => "least-loaded",
+        }
+    }
+}
+
+/// Diagnostic routing reason exposed via `x-iris-reason` and Prometheus metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouteReason {
+    PrefixHit,
+    SoftPd,
+    LeastLoaded,
+    Fallback,
+}
+
+impl RouteReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PrefixHit => "prefix-hit",
+            Self::SoftPd => "soft-pd",
+            Self::LeastLoaded => "least-loaded",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
+/// Parsed backend specification (`http://host:port` or `name=http://host:port`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendSpec {
+    pub id: String,
+    pub url: String,
+}
+
+pub fn parse_backend_spec(raw: &str, index: usize) -> Result<BackendSpec, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty backend specification".to_owned());
+    }
+    let (id, url_raw) = if let Some((name, rest)) = trimmed.split_once('=') {
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(format!("empty backend name in '{raw}'"));
+            }
+            (name.to_owned(), rest.trim())
+        } else {
+            (format!("backend-{index}"), trimmed)
+        }
+    } else {
+        (format!("backend-{index}"), trimmed)
+    };
+
+    if !(url_raw.starts_with("http://") || url_raw.starts_with("https://")) {
+        return Err(format!(
+            "backend '{raw}' must start with http:// or https://"
+        ));
+    }
+    let url = url_raw.trim_end_matches('/').to_owned();
+    Ok(BackendSpec { id, url })
+}
+
+/// Configured short model alias mapping to a target model name and optional default `core_parameters`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModelAlias {
+    pub alias: String,
+    pub target_model: String,
+    pub core_parameters: serde_json::Map<String, serde_json::Value>,
+}
+
+fn parse_alias_param_value(raw: &str) -> serde_json::Value {
+    match raw {
+        "true" => serde_json::Value::Bool(true),
+        "false" => serde_json::Value::Bool(false),
+        _ => {
+            if let Ok(i) = raw.parse::<i64>() {
+                serde_json::Value::Number(i.into())
+            } else if let Ok(u) = raw.parse::<u64>() {
+                serde_json::Value::Number(u.into())
+            } else if let Ok(f) = raw.parse::<f64>()
+                && f.is_finite()
+                && let Some(num) = serde_json::Number::from_f64(f)
+            {
+                serde_json::Value::Number(num)
+            } else {
+                serde_json::Value::String(raw.to_owned())
+            }
+        }
+    }
+}
+
+/// Parse a repeatable `--alias <ALIAS>=<TARGET>[?k1=v1,k2=v2]` specification.
+pub fn parse_model_alias(raw: &str) -> Result<ModelAlias, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty --alias specification".to_owned());
+    }
+    let Some((alias_raw, rest_raw)) = trimmed.split_once('=') else {
+        return Err(format!(
+            "invalid --alias '{raw}': expected ALIAS=TARGET[?k1=v1,k2=v2]"
+        ));
+    };
+    let alias = alias_raw.trim();
+    if alias.is_empty() {
+        return Err(format!("empty alias name in '{raw}'"));
+    }
+    if alias.contains('?') {
+        return Err(format!(
+            "invalid --alias '{raw}': alias name cannot contain '?'"
+        ));
+    }
+
+    let rest = rest_raw.trim();
+    let (target_model, core_parameters) =
+        if let Some((target_raw, query_raw)) = rest.split_once('?') {
+            let target = target_raw.trim();
+            if target.is_empty() {
+                return Err(format!("empty target model in '{raw}'"));
+            }
+            let query = query_raw.trim();
+            if query.is_empty() {
+                return Err(format!("empty core_parameters query after '?' in '{raw}'"));
+            }
+            let mut params = serde_json::Map::new();
+            for pair in query.split(',') {
+                let pair = pair.trim();
+                if pair.is_empty() {
+                    return Err(format!("empty core_parameters entry in '{raw}'"));
+                }
+                let Some((k_raw, v_raw)) = pair.split_once('=') else {
+                    return Err(format!(
+                        "invalid core_parameters entry '{pair}' in '{raw}': expected k=v"
+                    ));
+                };
+                let k = k_raw.trim();
+                let v = v_raw.trim();
+                if k.is_empty() {
+                    return Err(format!("empty core_parameters key in '{raw}'"));
+                }
+                if v.is_empty() {
+                    return Err(format!("empty core_parameters value for '{k}' in '{raw}'"));
+                }
+                params.insert(k.to_owned(), parse_alias_param_value(v));
+            }
+            (target.to_owned(), params)
+        } else {
+            if rest.is_empty() {
+                return Err(format!("empty target model in '{raw}'"));
+            }
+            (rest.to_owned(), serde_json::Map::new())
+        };
+
+    Ok(ModelAlias {
+        alias: alias.to_owned(),
+        target_model,
+        core_parameters,
+    })
+}
+
+/// Rewrite a JSON inference request body when `"model"` matches a configured [`ModelAlias`].
+///
+/// Rewrites `"model"` to `alias.target_model` and injects each configured `(k, v)` into top-level
+/// `"core_parameters"` only when `k` is not already supplied by the caller.
+/// Returns `None` on fast path (no aliases configured, empty body, non-JSON, or non-matching model).
+pub fn rewrite_alias_request(body: &[u8], aliases: &[ModelAlias]) -> Option<Bytes> {
+    if aliases.is_empty() || body.is_empty() {
+        return None;
+    }
+    let mut val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = val.as_object_mut()?;
+    let req_model = obj.get("model").and_then(|v| v.as_str())?;
+    let alias = aliases.iter().find(|a| a.alias == req_model)?;
+
+    obj.insert(
+        "model".to_owned(),
+        serde_json::Value::String(alias.target_model.clone()),
+    );
+    if !alias.core_parameters.is_empty() {
+        match obj.get_mut("core_parameters") {
+            Some(serde_json::Value::Object(existing_cp)) => {
+                for (k, v) in &alias.core_parameters {
+                    existing_cp.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            None | Some(serde_json::Value::Null) => {
+                obj.insert(
+                    "core_parameters".to_owned(),
+                    serde_json::Value::Object(alias.core_parameters.clone()),
+                );
+            }
+            Some(_) => {}
+        }
+    }
+
+    serde_json::to_vec(&val).ok().map(Bytes::from)
+}
+
+/// Configuration for [`Router`].
+#[derive(Debug, Clone)]
+pub struct RouterConfig {
+    pub policy: RoutingPolicy,
+    pub shared_selene: bool,
+    pub prefill_busy_threshold: u64,
+    pub prefix_lru_entries: usize,
+    pub unhealthy_threshold: u32,
+    pub max_prefix_imbalance: Option<u64>,
+    pub aliases: Vec<ModelAlias>,
+}
+
+impl RouterConfig {
+    /// Effective active-request lead a prefix-sticky backend may hold over the
+    /// least-loaded peer before spilling (`0` disables imbalance spillover).
+    pub fn effective_max_prefix_imbalance(&self) -> u64 {
+        self.max_prefix_imbalance
+            .unwrap_or(if self.shared_selene { 1 } else { 2 })
+    }
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self {
+            policy: RoutingPolicy::SoftPd,
+            shared_selene: false,
+            prefill_busy_threshold: 4096,
+            prefix_lru_entries: crate::prefix::DEFAULT_PREFIX_LRU_ENTRIES,
+            unhealthy_threshold: 3,
+            max_prefix_imbalance: None,
+            aliases: Vec::new(),
+        }
+    }
+}
+
+/// Per-backend state tracked by the router.
+pub struct BackendNode {
+    pub index: usize,
+    pub id: String,
+    pub url: String,
+    pub telemetry: AtomicTelemetry,
+    pub inflight_requests: AtomicUsize,
+    pub inflight_prefill_tokens: AtomicU64,
+    pub routed_total: AtomicU64,
+    pub routed_prefix_hit: AtomicU64,
+    pub routed_soft_pd: AtomicU64,
+    pub routed_least_loaded: AtomicU64,
+    pub routed_fallback: AtomicU64,
+    pub failovers_total: AtomicU64,
+    pub aborts_total: AtomicU64,
+    pub errors_total: AtomicU64,
+}
+
+impl BackendNode {
+    fn new(index: usize, spec: BackendSpec) -> Self {
+        Self {
+            index,
+            id: spec.id,
+            url: spec.url,
+            telemetry: AtomicTelemetry::new(),
+            inflight_requests: AtomicUsize::new(0),
+            inflight_prefill_tokens: AtomicU64::new(0),
+            routed_total: AtomicU64::new(0),
+            routed_prefix_hit: AtomicU64::new(0),
+            routed_soft_pd: AtomicU64::new(0),
+            routed_least_loaded: AtomicU64::new(0),
+            routed_fallback: AtomicU64::new(0),
+            failovers_total: AtomicU64::new(0),
+            aborts_total: AtomicU64::new(0),
+            errors_total: AtomicU64::new(0),
+        }
+    }
+
+    pub fn inflight_requests(&self) -> usize {
+        self.inflight_requests.load(Ordering::Acquire)
+    }
+
+    pub fn inflight_prefill_tokens(&self) -> u64 {
+        self.inflight_prefill_tokens.load(Ordering::Acquire)
+    }
+
+    fn release_prefill_tokens(&self, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        let mut cur = self.inflight_prefill_tokens.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(tokens);
+            match self.inflight_prefill_tokens.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn record_reason(&self, reason: RouteReason) {
+        self.routed_total.fetch_add(1, Ordering::Relaxed);
+        match reason {
+            RouteReason::PrefixHit => self.routed_prefix_hit.fetch_add(1, Ordering::Relaxed),
+            RouteReason::SoftPd => self.routed_soft_pd.fetch_add(1, Ordering::Relaxed),
+            RouteReason::LeastLoaded => self.routed_least_loaded.fetch_add(1, Ordering::Relaxed),
+            RouteReason::Fallback => self.routed_fallback.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+}
+
+/// Lock-free Prometheus histogram for Time-To-First-Token (`iris_ttft_seconds`).
+const TTFT_BUCKETS_SECS: [f64; 9] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
+
+struct TtftHistogram {
+    buckets: [AtomicU64; 9],
+    count: AtomicU64,
+    sum_micros: AtomicU64,
+}
+
+impl Default for TtftHistogram {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            count: AtomicU64::new(0),
+            sum_micros: AtomicU64::new(0),
+        }
+    }
+}
+
+impl TtftHistogram {
+    fn observe(&self, elapsed: std::time::Duration) {
+        let secs = elapsed.as_secs_f64();
+        let micros = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        for (i, &le) in TTFT_BUCKETS_SECS.iter().enumerate() {
+            if secs <= le {
+                self.buckets[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_micros.fetch_add(micros, Ordering::Relaxed);
+    }
+}
+
+/// Core Prefix-Sticky + Soft-PD scheduler.
+pub struct Router {
+    backends: Vec<Arc<BackendNode>>,
+    prefix_index: PrefixIndex,
+    config: RouterConfig,
+    rr_cursor: AtomicUsize,
+    ttft: TtftHistogram,
+    started_at: Instant,
+}
+
+impl Router {
+    pub fn new(specs: Vec<BackendSpec>, config: RouterConfig) -> Result<Arc<Self>, String> {
+        if specs.is_empty() {
+            return Err("at least one --backend is required".to_owned());
+        }
+        if specs.len() > MAX_BACKENDS {
+            return Err(format!("at most {MAX_BACKENDS} backends are supported"));
+        }
+        let mut seen = HashSet::with_capacity(specs.len());
+        let mut backends = Vec::with_capacity(specs.len());
+        for (idx, spec) in specs.into_iter().enumerate() {
+            if !seen.insert(spec.id.clone()) {
+                return Err(format!("duplicate backend id '{}'", spec.id));
+            }
+            backends.push(Arc::new(BackendNode::new(idx, spec)));
+        }
+
+        let mut seen_aliases = HashSet::with_capacity(config.aliases.len());
+        for alias in &config.aliases {
+            if alias.alias.trim().is_empty() {
+                return Err("empty model alias name".to_owned());
+            }
+            if alias.target_model.trim().is_empty() {
+                return Err(format!("empty target model for alias '{}'", alias.alias));
+            }
+            if !seen_aliases.insert(alias.alias.clone()) {
+                return Err(format!("duplicate model alias '{}'", alias.alias));
+            }
+        }
+
+        let prefix_index = PrefixIndex::new(config.prefix_lru_entries);
+        Ok(Arc::new(Self {
+            backends,
+            prefix_index,
+            config,
+            rr_cursor: AtomicUsize::new(0),
+            ttft: TtftHistogram::default(),
+            started_at: Instant::now(),
+        }))
+    }
+
+    pub fn backends(&self) -> &[Arc<BackendNode>] {
+        &self.backends
+    }
+
+    pub fn config(&self) -> &RouterConfig {
+        &self.config
+    }
+
+    pub fn prefix_index(&self) -> &PrefixIndex {
+        &self.prefix_index
+    }
+
+    pub fn healthy_count(&self) -> usize {
+        self.backends
+            .iter()
+            .filter(|b| b.telemetry.health() == HealthState::Healthy)
+            .count()
+    }
+
+    /// Select the optimal backend and return an RAII [`RequestLease`] that tracks
+    /// `inflight_requests` and `inflight_prefill_tokens` until TTFT / completion / drop.
+    pub fn acquire(
+        self: &Arc<Self>,
+        analysis: Option<PrefixAnalysis>,
+        exclude_mask: u64,
+    ) -> Option<RequestLease> {
+        let num = self.backends.len();
+        let requested_model = analysis.as_ref().and_then(|a| a.model.as_deref());
+
+        // Step 1: Filter excluded and unhealthy backends; keep sleeping only as fallback.
+        let mut healthy_idxs: Vec<usize> = Vec::with_capacity(num);
+        let mut sleeping_idxs: Vec<usize> = Vec::with_capacity(num);
+        for (i, b) in self.backends.iter().enumerate() {
+            if (exclude_mask & (1u64 << i)) != 0 {
+                continue;
+            }
+            match b.telemetry.health() {
+                HealthState::Healthy => healthy_idxs.push(i),
+                HealthState::Sleeping => sleeping_idxs.push(i),
+                HealthState::Unhealthy => {}
+            }
+        }
+
+        let (using_sleeping_fallback, mut eligible) = if !healthy_idxs.is_empty() {
+            (false, healthy_idxs)
+        } else if !sleeping_idxs.is_empty() {
+            (true, sleeping_idxs)
+        } else {
+            return None;
+        };
+
+        // Step 2: Optional model-capability filtering when backends advertise models.
+        if let Some(model) = requested_model {
+            let capable: Vec<usize> = eligible
+                .iter()
+                .copied()
+                .filter(|&i| self.backends[i].telemetry.serves_model(model) == Some(true))
+                .collect();
+            if !capable.is_empty() {
+                eligible = capable;
+            } else {
+                let any_known_serves = self
+                    .backends
+                    .iter()
+                    .any(|b| b.telemetry.serves_model(model) == Some(true));
+                let all_eligible_know_models = eligible
+                    .iter()
+                    .all(|&i| self.backends[i].telemetry.serves_model(model).is_some());
+                if any_known_serves && all_eligible_know_models {
+                    return None;
+                }
+            }
+        }
+
+        // Step 3: Prefix matching across backends (O(blocks) microseconds).
+        let matches: Vec<PrefixMatch> = match analysis.as_ref() {
+            Some(a) if a.has_prefix() => self.prefix_index.match_backends(a, num),
+            _ => vec![PrefixMatch::default(); num],
+        };
+
+        let req_total_tokens = analysis.as_ref().map(|a| a.estimated_tokens).unwrap_or(0);
+        let threshold = self.config.prefill_busy_threshold;
+
+        // Snapshot candidate telemetry once for a consistent scoring pass.
+        struct Candidate {
+            idx: usize,
+            snap: TelemetrySnapshot,
+            effective_active: u64,
+            prefill_tokens: u64,
+            is_prefill_busy: bool,
+            is_saturated: bool,
+            routed_total: u64,
+            pmatch: PrefixMatch,
+            base_score: f64,
+            full_score: f64,
+        }
+
+        let mut cands: Vec<Candidate> = Vec::with_capacity(eligible.len());
+        let mut min_effective_active = u64::MAX;
+        let mut any_non_prefill_busy = false;
+
+        for &idx in &eligible {
+            let b = &self.backends[idx];
+            let router_inflight = b.inflight_requests() as u64;
+            let snap = b.telemetry.snapshot();
+            let completed_since_scrape = snap
+                .completions_total
+                .saturating_sub(snap.scrape_completions_baseline);
+            let adjusted_flare_active = snap
+                .flare
+                .active_requests
+                .saturating_sub(completed_since_scrape);
+            let effective_active = if snap.flare.scraped {
+                router_inflight.max(adjusted_flare_active)
+            } else {
+                router_inflight
+            };
+            min_effective_active = min_effective_active.min(effective_active);
+
+            let prefill_tokens = b.inflight_prefill_tokens();
+            let is_prefill_busy = threshold > 0 && prefill_tokens >= threshold;
+            let is_saturated = is_backend_saturated(&snap, router_inflight, completed_since_scrape);
+            if !is_prefill_busy && !is_saturated {
+                any_non_prefill_busy = true;
+            }
+
+            cands.push(Candidate {
+                idx,
+                snap,
+                effective_active,
+                prefill_tokens,
+                is_prefill_busy,
+                is_saturated,
+                routed_total: b.routed_total.load(Ordering::Relaxed),
+                pmatch: matches[idx],
+                base_score: 0.0,
+                full_score: 0.0,
+            });
+        }
+
+        // Step 4: Score every eligible backend transparently.
+        let max_imbalance = self.config.effective_max_prefix_imbalance();
+        let any_non_prefill_busy_within_imbalance = cands.iter().any(|c| {
+            !c.is_prefill_busy
+                && !c.is_saturated
+                && (max_imbalance == 0
+                    || c.effective_active.saturating_sub(min_effective_active) < max_imbalance)
+        });
+        for c in &mut cands {
+            let snap = &c.snap;
+            let sat_penalty = if c.is_saturated { 100_000.0 } else { 0.0 };
+            let load_cost = (c.effective_active as f64) * 10.0;
+            let queue_cost = if snap.flare.scraped {
+                (snap.flare.pending_requests as f64) * 35.0
+                    + (snap.flare.parked_requests as f64) * 50.0
+                    + (snap.flare.swapped_requests as f64) * 80.0
+                    + (snap.flare.host_cache_inbound_waiting as f64) * 12.0
+                    + (snap.recent_host_cache_refusals.min(20) as f64) * 15.0
+            } else {
+                0.0
+            };
+            let kv_cost = if snap.flare.scraped {
+                let ratio = snap.flare.kv_cache_usage_ratio.clamp(0.0, 1.0);
+                let cliff = if ratio > 0.85 {
+                    (ratio - 0.85) * 400.0
+                } else {
+                    0.0
+                };
+                ratio * 40.0 + cliff
+            } else {
+                0.0
+            };
+            let preemption_cost = if snap.flare.scraped {
+                (snap.flare.preemptions_total.min(100) as f64) * 2.0
+                    + (snap.recent_preemptions.min(20) as f64) * 25.0
+            } else {
+                0.0
+            };
+
+            let imbalance = c.effective_active.saturating_sub(min_effective_active);
+            let prefix_credit = match self.config.policy {
+                RoutingPolicy::LeastLoaded => 0.0,
+                RoutingPolicy::Prefix | RoutingPolicy::SoftPd => {
+                    if c.pmatch.matched_blocks > 0 || c.pmatch.matched_bytes > 0 {
+                        if max_imbalance > 0 && imbalance >= max_imbalance {
+                            0.0
+                        } else {
+                            let matched_ratio = if c.pmatch.total_blocks > 0 {
+                                (c.pmatch.matched_blocks as f64 / c.pmatch.total_blocks as f64)
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let raw_credit = 30.0
+                                + matched_ratio * 50.0
+                                + (c.pmatch.matched_blocks.min(256) as f64) * 0.25;
+                            // With --shared-selene, scale down prefix stickiness when the
+                            // sticky backend is busy or prefilling so idle peers can absorb
+                            // traffic using ~99.7% Selene cross-pair KV restore.
+                            if self.config.shared_selene
+                                && (c.effective_active > min_effective_active || c.is_prefill_busy)
+                            {
+                                raw_credit * 0.10
+                            } else {
+                                raw_credit
+                            }
+                        }
+                    } else {
+                        0.0
+                    }
+                }
+            };
+
+            let base_score =
+                sat_penalty + load_cost + queue_cost + kv_cost + preemption_cost - prefix_credit;
+
+            let soft_pd_penalty = if self.config.policy == RoutingPolicy::SoftPd
+                && c.is_prefill_busy
+                && any_non_prefill_busy
+            {
+                let uncached = c.pmatch.estimated_uncached_tokens;
+                let is_short_req = uncached < threshold && req_total_tokens < threshold * 2;
+                if is_short_req {
+                    200.0
+                } else if any_non_prefill_busy_within_imbalance {
+                    // Spread concurrent large prefills across replicas instead of stacking,
+                    // while respecting max_prefix_imbalance so heavy shared-prefix bursts
+                    // still split evenly before the peer completes its first prefill.
+                    let backlog_mult = (c.prefill_tokens as f64 / threshold.max(1) as f64).min(8.0);
+                    40.0 + backlog_mult * 15.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            c.base_score = base_score;
+            c.full_score = base_score + soft_pd_penalty;
+        }
+
+        // Step 5: Deterministic selection with exact round-robin tie-breaking.
+        let cursor = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
+        let pick_best = |use_full: bool| -> usize {
+            let mut best_pos = 0usize;
+            for pos in 1..cands.len() {
+                let a = &cands[pos];
+                let b = &cands[best_pos];
+                let sa = if use_full { a.full_score } else { a.base_score };
+                let sb = if use_full { b.full_score } else { b.base_score };
+                let better = if (sa - sb).abs() > 1e-6 {
+                    sa < sb
+                } else if a.effective_active != b.effective_active {
+                    a.effective_active < b.effective_active
+                } else if a.routed_total != b.routed_total {
+                    a.routed_total < b.routed_total
+                } else {
+                    let da = (a.idx + num - (cursor % num)) % num;
+                    let db = (b.idx + num - (cursor % num)) % num;
+                    da < db
+                };
+                if better {
+                    best_pos = pos;
+                }
+            }
+            best_pos
+        };
+
+        let chosen_pos = pick_best(true);
+        let base_pos = pick_best(false);
+        let chosen = &cands[chosen_pos];
+        let base_best = &cands[base_pos];
+
+        let reason = if exclude_mask != 0 || using_sleeping_fallback {
+            RouteReason::Fallback
+        } else if self.config.policy == RoutingPolicy::SoftPd
+            && !chosen.is_prefill_busy
+            && ((chosen.idx != base_best.idx && base_best.is_prefill_busy)
+                || (req_total_tokens < threshold
+                    && cands.iter().any(|c| {
+                        c.is_prefill_busy
+                            && (c.pmatch.matched_blocks > 0
+                                || c.effective_active <= chosen.effective_active)
+                    })))
+        {
+            RouteReason::SoftPd
+        } else if self.config.policy != RoutingPolicy::LeastLoaded
+            && (chosen.pmatch.matched_blocks > 0 || chosen.pmatch.matched_bytes > 0)
+        {
+            RouteReason::PrefixHit
+        } else {
+            RouteReason::LeastLoaded
+        };
+
+        let backend_idx = chosen.idx;
+        let prefill_tokens = chosen.pmatch.estimated_uncached_tokens;
+        let backend = &self.backends[backend_idx];
+
+        backend.inflight_requests.fetch_add(1, Ordering::AcqRel);
+        if prefill_tokens > 0 {
+            backend
+                .inflight_prefill_tokens
+                .fetch_add(prefill_tokens, Ordering::AcqRel);
+        }
+        backend.record_reason(reason);
+        if exclude_mask != 0 {
+            backend.failovers_total.fetch_add(1, Ordering::Relaxed);
+        }
+
+        Some(RequestLease {
+            router: Arc::clone(self),
+            backend_idx,
+            reason,
+            prefill_tokens,
+            prefill_released: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+            dispatched_at: Instant::now(),
+            prefix_analysis: analysis,
+        })
+    }
+
+    /// Build JSON status payload for `GET /status`.
+    pub fn status_json(&self) -> serde_json::Value {
+        let mut total_inflight_requests = 0usize;
+        let mut total_inflight_prefill_tokens = 0u64;
+        let mut total_routed = 0u64;
+        let mut total_prefix_hits = 0u64;
+        let mut total_soft_pd_steers = 0u64;
+        let mut healthy_backends = 0usize;
+
+        let mut backends_json = Vec::with_capacity(self.backends.len());
+        for b in &self.backends {
+            let snap = b.telemetry.snapshot();
+            let models = b.telemetry.models_cache().model_ids;
+            let inflight = b.inflight_requests();
+            let prefill = b.inflight_prefill_tokens();
+            let routed = b.routed_total.load(Ordering::Relaxed);
+            let prefix_hits = b.routed_prefix_hit.load(Ordering::Relaxed);
+            let soft_pd = b.routed_soft_pd.load(Ordering::Relaxed);
+
+            if snap.health == HealthState::Healthy {
+                healthy_backends += 1;
+            }
+            total_inflight_requests += inflight;
+            total_inflight_prefill_tokens += prefill;
+            total_routed += routed;
+            total_prefix_hits += prefix_hits;
+            total_soft_pd_steers += soft_pd;
+
+            backends_json.push(serde_json::json!({
+                "id": b.id,
+                "url": b.url,
+                "health": snap.health,
+                "inflight_requests": inflight,
+                "inflight_prefill_tokens": prefill,
+                "routed_total": routed,
+                "prefix_hits_total": prefix_hits,
+                "soft_pd_steers_total": soft_pd,
+                "least_loaded_total": b.routed_least_loaded.load(Ordering::Relaxed),
+                "fallback_total": b.routed_fallback.load(Ordering::Relaxed),
+                "failovers_total": b.failovers_total.load(Ordering::Relaxed),
+                "aborts_total": b.aborts_total.load(Ordering::Relaxed),
+                "errors_total": b.errors_total.load(Ordering::Relaxed),
+                "max_concurrency": snap.max_concurrency,
+                "models": models,
+                "telemetry": snap.flare,
+            }));
+        }
+
+        let prefix_hit_rate = if total_routed > 0 {
+            total_prefix_hits as f64 / total_routed as f64
+        } else {
+            0.0
+        };
+
+        serde_json::json!({
+            "status": if healthy_backends > 0 { "ok" } else { "degraded" },
+            "uptime_s": (self.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+            "policy": self.config.policy.as_str(),
+            "shared_selene": self.config.shared_selene,
+            "max_prefix_imbalance": self.config.effective_max_prefix_imbalance(),
+            "prefill_busy_threshold": self.config.prefill_busy_threshold,
+            "healthy_backends": healthy_backends,
+            "total_backends": self.backends.len(),
+            "prefix_lru_entries": self.prefix_index.len(),
+            "prefix_lru_capacity": self.prefix_index.capacity(),
+            "total_inflight_requests": total_inflight_requests,
+            "total_inflight_prefill_tokens": total_inflight_prefill_tokens,
+            "total_routed": total_routed,
+            "total_prefix_hits": total_prefix_hits,
+            "prefix_hit_rate": prefix_hit_rate,
+            "total_soft_pd_steers": total_soft_pd_steers,
+            "aliases": self.config.aliases,
+            "backends": backends_json,
+        })
+    }
+
+    /// Render native Prometheus exposition format for `GET /metrics`.
+    pub fn render_prometheus_metrics(&self) -> String {
+        let mut out = String::with_capacity(2048);
+
+        out.push_str("# HELP iris_requests_total Total routed requests by backend and reason.\n");
+        out.push_str("# TYPE iris_requests_total counter\n");
+        for b in &self.backends {
+            let id = escape_prom_label(&b.id);
+            let _ = writeln!(
+                out,
+                "iris_requests_total{{backend=\"{id}\",reason=\"prefix-hit\"}} {}",
+                b.routed_prefix_hit.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "iris_requests_total{{backend=\"{id}\",reason=\"soft-pd\"}} {}",
+                b.routed_soft_pd.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "iris_requests_total{{backend=\"{id}\",reason=\"least-loaded\"}} {}",
+                b.routed_least_loaded.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "iris_requests_total{{backend=\"{id}\",reason=\"fallback\"}} {}",
+                b.routed_fallback.load(Ordering::Relaxed)
+            );
+        }
+
+        out.push_str(
+            "# HELP iris_prefix_hits_total Total prefix-matched requests routed per backend.\n",
+        );
+        out.push_str("# TYPE iris_prefix_hits_total counter\n");
+        for b in &self.backends {
+            let id = escape_prom_label(&b.id);
+            let _ = writeln!(
+                out,
+                "iris_prefix_hits_total{{backend=\"{id}\"}} {}",
+                b.routed_prefix_hit.load(Ordering::Relaxed)
+            );
+        }
+
+        out.push_str("# HELP iris_soft_pd_steers_total Total requests steered via Soft-PD prefill isolation.\n");
+        out.push_str("# TYPE iris_soft_pd_steers_total counter\n");
+        for b in &self.backends {
+            let id = escape_prom_label(&b.id);
+            let _ = writeln!(
+                out,
+                "iris_soft_pd_steers_total{{backend=\"{id}\"}} {}",
+                b.routed_soft_pd.load(Ordering::Relaxed)
+            );
+        }
+
+        out.push_str(
+            "# HELP iris_backend_inflight_requests Current router-tracked in-flight requests.\n",
+        );
+        out.push_str("# TYPE iris_backend_inflight_requests gauge\n");
+        for b in &self.backends {
+            let id = escape_prom_label(&b.id);
+            let _ = writeln!(
+                out,
+                "iris_backend_inflight_requests{{backend=\"{id}\"}} {}",
+                b.inflight_requests()
+            );
+        }
+
+        out.push_str("# HELP iris_backend_inflight_prefill_tokens Current router-tracked prefill tokens awaiting TTFT.\n");
+        out.push_str("# TYPE iris_backend_inflight_prefill_tokens gauge\n");
+        for b in &self.backends {
+            let id = escape_prom_label(&b.id);
+            let _ = writeln!(
+                out,
+                "iris_backend_inflight_prefill_tokens{{backend=\"{id}\"}} {}",
+                b.inflight_prefill_tokens()
+            );
+        }
+
+        out.push_str("# HELP iris_backend_healthy Backend health status (1=healthy, 0=sleeping/unhealthy).\n");
+        out.push_str("# TYPE iris_backend_healthy gauge\n");
+        for b in &self.backends {
+            let id = escape_prom_label(&b.id);
+            let val = usize::from(b.telemetry.health() == HealthState::Healthy);
+            let _ = writeln!(out, "iris_backend_healthy{{backend=\"{id}\"}} {val}");
+        }
+
+        out.push_str(
+            "# HELP iris_prefix_lru_entries Active entries in the prefix block LRU index.\n",
+        );
+        out.push_str("# TYPE iris_prefix_lru_entries gauge\n");
+        let _ = writeln!(out, "iris_prefix_lru_entries {}", self.prefix_index.len());
+
+        out.push_str("# HELP iris_ttft_seconds Time to first upstream response byte in seconds.\n");
+        out.push_str("# TYPE iris_ttft_seconds histogram\n");
+        for (i, &le) in TTFT_BUCKETS_SECS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "iris_ttft_seconds_bucket{{le=\"{le}\"}} {}",
+                self.ttft.buckets[i].load(Ordering::Relaxed)
+            );
+        }
+        let count = self.ttft.count.load(Ordering::Relaxed);
+        let sum_secs = self.ttft.sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let _ = writeln!(out, "iris_ttft_seconds_bucket{{le=\"+Inf\"}} {count}");
+        let _ = writeln!(out, "iris_ttft_seconds_sum {sum_secs:.6}");
+        let _ = writeln!(out, "iris_ttft_seconds_count {count}");
+
+        out.push_str("# HELP iris_uptime_seconds Elapsed seconds since iris started.\n");
+        out.push_str("# TYPE iris_uptime_seconds gauge\n");
+        let _ = writeln!(
+            out,
+            "iris_uptime_seconds {:.3}",
+            self.started_at.elapsed().as_secs_f64()
+        );
+
+        out
+    }
+}
+
+fn is_backend_saturated(
+    snap: &TelemetrySnapshot,
+    router_inflight: u64,
+    completed_since_scrape: u64,
+) -> bool {
+    if snap.flare.scraped {
+        let adjusted_active = snap
+            .flare
+            .active_requests
+            .saturating_sub(completed_since_scrape);
+        let adjusted_free_slots = snap
+            .flare
+            .free_request_slots
+            .saturating_add(completed_since_scrape);
+        let adjusted_http_inflight = snap
+            .flare
+            .http_inflight_requests
+            .saturating_sub(completed_since_scrape);
+        let flare_busy =
+            adjusted_active > 0 || snap.flare.pending_requests > 0 || router_inflight > 0;
+        if adjusted_free_slots == 0 && flare_busy {
+            return true;
+        }
+        if snap.flare.http_request_capacity > 0
+            && adjusted_http_inflight >= snap.flare.http_request_capacity
+        {
+            return true;
+        }
+    }
+    snap.max_concurrency > 0 && router_inflight >= snap.max_concurrency as u64
+}
+
+fn escape_prom_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// RAII lease guarding a dispatched request's `inflight_requests` and `inflight_prefill_tokens`.
+///
+/// Dropping the lease (on normal EOF, client disconnect, error, or panic) unconditionally
+/// releases all tracked counters so slots and prefill token budgets can never leak.
+pub struct RequestLease {
+    router: Arc<Router>,
+    backend_idx: usize,
+    reason: RouteReason,
+    prefill_tokens: u64,
+    prefill_released: AtomicBool,
+    completed: AtomicBool,
+    dispatched_at: Instant,
+    prefix_analysis: Option<PrefixAnalysis>,
+}
+
+impl RequestLease {
+    pub fn backend(&self) -> &BackendNode {
+        &self.router.backends[self.backend_idx]
+    }
+
+    pub fn backend_idx(&self) -> usize {
+        self.backend_idx
+    }
+
+    pub fn reason(&self) -> RouteReason {
+        self.reason
+    }
+
+    pub fn prefill_tokens(&self) -> u64 {
+        self.prefill_tokens
+    }
+
+    /// Release `inflight_prefill_tokens`, record TTFT, and commit prefix blocks on the
+    /// first non-empty upstream response/SSE chunk. Idempotent across repeated calls.
+    pub fn mark_first_byte(&self) {
+        if self
+            .prefill_released
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let backend = self.backend();
+            backend.release_prefill_tokens(self.prefill_tokens);
+            self.router.ttft.observe(self.dispatched_at.elapsed());
+            if let Some(analysis) = self.prefix_analysis.as_ref() {
+                self.router.prefix_index.record(analysis, self.backend_idx);
+            }
+        }
+    }
+
+    /// Mark that the upstream response completed cleanly (prevents abort counter increment).
+    pub fn mark_completed(&self) {
+        self.completed.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for RequestLease {
+    fn drop(&mut self) {
+        let backend = &self.router.backends[self.backend_idx];
+        if !self.prefill_released.swap(true, Ordering::AcqRel) {
+            backend.release_prefill_tokens(self.prefill_tokens);
+        }
+        let mut cur = backend.inflight_requests.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(1);
+            match backend.inflight_requests.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        backend.telemetry.record_router_completion();
+        if !self.completed.load(Ordering::Acquire) {
+            backend.aborts_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}

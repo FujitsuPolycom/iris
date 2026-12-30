@@ -1,0 +1,1293 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use http::Request;
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use serde::Serialize;
+use tokio::task::JoinHandle;
+
+use crate::router::BackendNode;
+
+pub type HttpClient = Client<HttpConnector, Full<Bytes>>;
+
+/// Backend health state tracked from background `/metrics` & `/v1/models` probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HealthState {
+    Healthy = 0,
+    Sleeping = 1,
+    Unhealthy = 2,
+}
+
+impl HealthState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Healthy,
+            1 => Self::Sleeping,
+            _ => Self::Unhealthy,
+        }
+    }
+}
+
+/// Exact verified `flare 0.8.0` Prometheus gauges and counters.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct FlareMetrics {
+    pub scraped: bool,
+    pub active_requests: u64,
+    pub pending_requests: u64,
+    pub parked_requests: u64,
+    pub swapped_requests: u64,
+    pub free_request_slots: u64,
+    pub http_inflight_requests: u64,
+    pub http_request_capacity: u64,
+    pub kv_cache_usage_ratio: f64,
+    pub free_kv_tokens: u64,
+    pub total_kv_tokens: u64,
+    pub cached_kv_tokens: u64,
+    pub reserved_kv_pages: u64,
+    pub sleeping: bool,
+    pub preemptions_total: u64,
+    pub generated_tokens_last_minute: u64,
+    pub cache_hits_total: u64,
+    pub cache_lookups_total: u64,
+    pub cache_reused_tokens_total: u64,
+    pub host_cache_inbound_waiting: u64,
+    pub host_cache_pool_refusal_drops_total: u64,
+}
+
+/// Hand-rolled, zero-regex, zero-allocation Prometheus text exposition parser
+/// for the exact `flare 0.8.0` metrics vocabulary.
+pub fn parse_flare_metrics(body: &str) -> FlareMetrics {
+    let mut m = FlareMetrics::default();
+
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, val)) = parse_prom_line(line) else {
+            continue;
+        };
+        if !val.is_finite() {
+            continue;
+        }
+        match name {
+            "flare_active_requests" => {
+                m.scraped = true;
+                m.active_requests = float_to_u64(val);
+            }
+            "flare_pending_requests" => {
+                m.scraped = true;
+                m.pending_requests = float_to_u64(val);
+            }
+            "flare_parked_requests" => {
+                m.scraped = true;
+                m.parked_requests = float_to_u64(val);
+            }
+            "flare_swapped_requests" => {
+                m.scraped = true;
+                m.swapped_requests = float_to_u64(val);
+            }
+            "flare_free_request_slots" => {
+                m.scraped = true;
+                m.free_request_slots = float_to_u64(val);
+            }
+            "flare_http_inflight_requests" => {
+                m.scraped = true;
+                m.http_inflight_requests = float_to_u64(val);
+            }
+            "flare_http_request_capacity" => {
+                m.scraped = true;
+                m.http_request_capacity = float_to_u64(val);
+            }
+            "flare_kv_cache_usage_ratio" => {
+                m.scraped = true;
+                m.kv_cache_usage_ratio = val.clamp(0.0, 1.0);
+            }
+            "flare_free_kv_tokens" => {
+                m.scraped = true;
+                m.free_kv_tokens = float_to_u64(val);
+            }
+            "flare_total_kv_tokens" => {
+                m.scraped = true;
+                m.total_kv_tokens = float_to_u64(val);
+            }
+            "flare_cached_kv_tokens" => {
+                m.scraped = true;
+                m.cached_kv_tokens = float_to_u64(val);
+            }
+            "flare_reserved_kv_pages" => {
+                m.scraped = true;
+                m.reserved_kv_pages = float_to_u64(val);
+            }
+            "flare_sleeping" => {
+                m.scraped = true;
+                m.sleeping = val >= 0.5;
+            }
+            "flare_preemptions_total" => {
+                m.scraped = true;
+                m.preemptions_total = float_to_u64(val);
+            }
+            "flare_generated_tokens_last_minute" => {
+                m.scraped = true;
+                m.generated_tokens_last_minute = float_to_u64(val);
+            }
+            "flare_cache_hits_total" => {
+                m.scraped = true;
+                m.cache_hits_total = float_to_u64(val);
+            }
+            "flare_cache_lookups_total" => {
+                m.scraped = true;
+                m.cache_lookups_total = float_to_u64(val);
+            }
+            "flare_cache_reused_tokens_total" => {
+                m.scraped = true;
+                m.cache_reused_tokens_total = float_to_u64(val);
+            }
+            "flare_host_cache_inbound_waiting" => {
+                m.scraped = true;
+                m.host_cache_inbound_waiting = float_to_u64(val);
+            }
+            "flare_host_cache_pool_refusal_drops_total" => {
+                m.scraped = true;
+                m.host_cache_pool_refusal_drops_total = m
+                    .host_cache_pool_refusal_drops_total
+                    .saturating_add(float_to_u64(val));
+            }
+            _ => {}
+        }
+    }
+
+    m
+}
+
+/// Parses a single Prometheus sample line into `(metric_name, value)` without allocations.
+/// Handles optional `{key="val",...}` labels (including quoted braces/spaces) and optional timestamps.
+fn parse_prom_line(line: &str) -> Option<(&str, f64)> {
+    let (name, _, _, val) = parse_prom_sample_full(line)?;
+    Some((name, val))
+}
+
+/// Parses a single Prometheus sample line into `(metric_name, full_series_key, raw_value, value_f64)`.
+fn parse_prom_sample_full(line: &str) -> Option<(&str, &str, &str, f64)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'{') {
+        i += 1;
+    }
+    if i == 0 || i >= bytes.len() {
+        return None;
+    }
+    let name = &line[..i];
+
+    // Optional label block `{...}`.
+    if bytes[i] == b'{' {
+        i += 1;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut closed = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+            } else if b == b'"' {
+                in_quotes = true;
+            } else if b == b'}' {
+                i += 1;
+                closed = true;
+                break;
+            }
+            i += 1;
+        }
+        if !closed {
+            return None;
+        }
+    }
+    let key = &line[..i];
+
+    // Skip whitespace before sample value.
+    let ws_start = i;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i == ws_start || i >= bytes.len() {
+        return None;
+    }
+
+    // Read sample value token up to next whitespace (optional timestamp follows).
+    let val_start = i;
+    while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let raw_val = &line[val_start..i];
+    let val = raw_val.parse::<f64>().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    Some((name, key, raw_val, val))
+}
+
+#[inline]
+fn parse_exact_int(raw: &str) -> Option<i128> {
+    if raw.contains(['.', 'e', 'E']) {
+        return None;
+    }
+    raw.parse::<i128>().ok()
+}
+
+#[inline]
+fn is_router_owned_metric(name: &str) -> bool {
+    name.starts_with("iris_")
+        || name.starts_with("flare_router_")
+        || name == "flare_proxy_healthy_backends"
+}
+
+#[inline]
+fn is_max_metric(family: &str) -> bool {
+    matches!(
+        family,
+        "flare_kv_page_tokens"
+            | "flare_speculative_draft_tokens"
+            | "flare_decode_weight_bytes"
+            | "flare_first_response_window_seconds"
+            | "flare_first_response_capacity"
+            | "flare_first_response_truncated"
+            | "flare_host_cache_background_batch_bytes"
+            | "flare_uptime_seconds"
+            | "flare_constrained_max_inflight"
+            | "flare_host_cache_pool_inbound_bytes_per_second"
+            | "flare_input_decoded_source_capacity"
+            | "flare_input_cache_staging_limit"
+    )
+}
+
+#[inline]
+fn clean_f64(v: f64) -> f64 {
+    if !v.is_finite() || v == 0.0 { 0.0 } else { v }
+}
+
+struct SeriesAcc {
+    all_int: bool,
+    int_sum: i128,
+    int_max: i128,
+    float_sum: f64,
+    float_max: f64,
+}
+
+impl SeriesAcc {
+    fn new(raw_val: &str, val_f64: f64) -> Self {
+        if let Some(iv) = parse_exact_int(raw_val) {
+            Self {
+                all_int: true,
+                int_sum: iv,
+                int_max: iv,
+                float_sum: val_f64,
+                float_max: val_f64,
+            }
+        } else {
+            Self {
+                all_int: false,
+                int_sum: 0,
+                int_max: 0,
+                float_sum: val_f64,
+                float_max: val_f64,
+            }
+        }
+    }
+
+    fn merge(&mut self, raw_val: &str, val_f64: f64) {
+        if self.all_int {
+            if let Some(iv) = parse_exact_int(raw_val) {
+                self.int_sum = self.int_sum.saturating_add(iv);
+                if iv > self.int_max {
+                    self.int_max = iv;
+                }
+            } else {
+                self.all_int = false;
+            }
+        }
+        self.float_sum += val_f64;
+        if val_f64 > self.float_max {
+            self.float_max = val_f64;
+        }
+    }
+}
+
+fn resolve_family<'a>(metric_name: &'a str, compound_families: &HashSet<String>) -> &'a str {
+    if let Some(base) = metric_name.strip_suffix("_bucket") {
+        return base;
+    }
+    if let Some(base) = metric_name.strip_suffix("_sum")
+        && compound_families.contains(base)
+    {
+        return base;
+    }
+    if let Some(base) = metric_name.strip_suffix("_count")
+        && compound_families.contains(base)
+    {
+        return base;
+    }
+    metric_name
+}
+
+/// Pure-Rust, strict-OpenMetrics generic Prometheus exposition aggregator.
+///
+/// Groups all series contiguously by metric family (`base` name) in deterministic first-seen
+/// order, preserves exact `# HELP` / `# TYPE` headers without duplicates, keeps exact `i128`
+/// integer precision for integer counters/gauges, strips any upstream router-owned metrics,
+/// and applies exact Flare semantic aggregation rules.
+pub fn aggregate_prometheus_metrics(samples: &[(&str, &str)]) -> String {
+    let mut helps: HashMap<String, String> = HashMap::new();
+    let mut types: HashMap<String, String> = HashMap::new();
+    let mut compound_families: HashSet<String> = HashSet::new();
+
+    // Pass 1: Collect first-seen `# HELP` / `# TYPE` headers and identify histogram/summary families.
+    for &(_backend_id, raw) in samples {
+        for raw_line in raw.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                if let Some(family) = rest.split_whitespace().next()
+                    && !is_router_owned_metric(family)
+                {
+                    helps
+                        .entry(family.to_owned())
+                        .or_insert_with(|| line.to_owned());
+                }
+            } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let mut parts = rest.split_whitespace();
+                if let Some(family) = parts.next()
+                    && !is_router_owned_metric(family)
+                {
+                    types
+                        .entry(family.to_owned())
+                        .or_insert_with(|| line.to_owned());
+                    if let Some(ty) = parts.next()
+                        && (ty == "histogram" || ty == "summary")
+                    {
+                        compound_families.insert(family.to_owned());
+                    }
+                }
+            } else if !line.starts_with('#')
+                && let Some((name, _, _, _)) = parse_prom_sample_full(line)
+                && let Some(base) = name.strip_suffix("_bucket")
+                && !is_router_owned_metric(base)
+            {
+                compound_families.insert(base.to_owned());
+            }
+        }
+    }
+
+    // Pass 2: Parse and accumulate all series grouped contiguously by metric family.
+    let n = samples.len();
+    let mut family_order: Vec<String> = Vec::new();
+    let mut family_series: HashMap<String, Vec<String>> = HashMap::new();
+    let mut series_acc: HashMap<String, SeriesAcc> = HashMap::new();
+
+    let mut kv_ratio_per_backend: Vec<Option<f64>> = vec![None; n];
+    let mut total_kv_tokens_per_backend: Vec<Option<f64>> = vec![None; n];
+    let mut first_resp_median_per_backend: Vec<Option<f64>> = vec![None; n];
+    let mut first_resp_samples_per_backend: Vec<Option<f64>> = vec![None; n];
+    let mut sleeping_per_backend: Vec<Option<f64>> = vec![None; n];
+
+    let mut has_request_kv_pages = false;
+    let mut request_kv_pages_sum = 0.0f64;
+    let mut has_reserved_kv_pages = false;
+    let mut reserved_kv_pages_sum = 0.0f64;
+    let mut has_total_kv_pages = false;
+    let mut total_kv_pages_sum = 0.0f64;
+
+    for (idx, &(_backend_id, raw)) in samples.iter().enumerate() {
+        for raw_line in raw.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((name, key, raw_val, val_f64)) = parse_prom_sample_full(line) else {
+                continue;
+            };
+            let family = resolve_family(name, &compound_families);
+            if is_router_owned_metric(name) || is_router_owned_metric(family) {
+                continue;
+            }
+
+            // Capture cross-metric inputs for semantic ratio/weighted/logical aggregations.
+            match key {
+                "flare_kv_cache_usage_ratio" => kv_ratio_per_backend[idx] = Some(val_f64),
+                "flare_total_kv_tokens" => total_kv_tokens_per_backend[idx] = Some(val_f64),
+                "flare_request_kv_pages" => {
+                    has_request_kv_pages = true;
+                    request_kv_pages_sum += val_f64;
+                }
+                "flare_reserved_kv_pages" => {
+                    has_reserved_kv_pages = true;
+                    reserved_kv_pages_sum += val_f64;
+                }
+                "flare_total_kv_pages" => {
+                    has_total_kv_pages = true;
+                    total_kv_pages_sum += val_f64;
+                }
+                "flare_first_response_median_seconds" => {
+                    first_resp_median_per_backend[idx] = Some(val_f64);
+                }
+                "flare_first_response_samples" => {
+                    first_resp_samples_per_backend[idx] = Some(val_f64);
+                }
+                "flare_sleeping" => sleeping_per_backend[idx] = Some(val_f64),
+                _ => {}
+            }
+
+            if let Some(acc) = series_acc.get_mut(key) {
+                acc.merge(raw_val, val_f64);
+            } else {
+                if !family_series.contains_key(family) {
+                    family_order.push(family.to_owned());
+                    family_series.insert(family.to_owned(), Vec::new());
+                }
+                if let Some(list) = family_series.get_mut(family) {
+                    list.push(key.to_owned());
+                }
+                series_acc.insert(key.to_owned(), SeriesAcc::new(raw_val, val_f64));
+            }
+        }
+    }
+
+    // Pass 3: Render contiguous OpenMetrics-compliant exposition.
+    let mut out =
+        String::with_capacity(samples.iter().map(|(_, s)| s.len()).max().unwrap_or(256) + 256);
+
+    for family in &family_order {
+        if let Some(help) = helps.get(family) {
+            out.push_str(help);
+            out.push('\n');
+        }
+        if let Some(ty) = types.get(family) {
+            out.push_str(ty);
+            out.push('\n');
+        }
+
+        let Some(keys) = family_series.get_mut(family) else {
+            continue;
+        };
+
+        // Ensure histogram/summary `_bucket` lines always precede `_sum` and `_count`.
+        if compound_families.contains(family) {
+            keys.sort_by_key(|k| {
+                let mname = k.split('{').next().unwrap_or(k.as_str());
+                if mname.ends_with("_bucket") {
+                    0u8
+                } else if mname.ends_with("_sum") {
+                    2u8
+                } else if mname.ends_with("_count") {
+                    3u8
+                } else {
+                    1u8
+                }
+            });
+        }
+
+        for key in keys.iter() {
+            let Some(acc) = series_acc.get(key) else {
+                continue;
+            };
+            match key.as_str() {
+                "flare_kv_cache_usage_ratio" => {
+                    let ratio = if has_total_kv_pages
+                        && total_kv_pages_sum > 0.0
+                        && (has_request_kv_pages || has_reserved_kv_pages)
+                    {
+                        ((request_kv_pages_sum + reserved_kv_pages_sum) / total_kv_pages_sum)
+                            .clamp(0.0, 1.0)
+                    } else {
+                        let mut w_sum = 0.0f64;
+                        let mut w_tot = 0.0f64;
+                        let mut plain_sum = 0.0f64;
+                        let mut plain_cnt = 0usize;
+                        for i in 0..n {
+                            if let Some(r) = kv_ratio_per_backend[i] {
+                                let clamped = r.clamp(0.0, 1.0);
+                                plain_sum += clamped;
+                                plain_cnt += 1;
+                                if let Some(toks) = total_kv_tokens_per_backend[i]
+                                    && toks > 0.0
+                                {
+                                    w_sum += clamped * toks;
+                                    w_tot += toks;
+                                }
+                            }
+                        }
+                        if w_tot > 0.0 {
+                            (w_sum / w_tot).clamp(0.0, 1.0)
+                        } else if plain_cnt > 0 {
+                            (plain_sum / plain_cnt as f64).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    };
+                    let _ = writeln!(out, "{key} {}", clean_f64(ratio));
+                }
+                "flare_sleeping" => {
+                    let all_sleeping = n > 0
+                        && sleeping_per_backend
+                            .iter()
+                            .all(|s| matches!(s, Some(v) if *v >= 0.5));
+                    let _ = writeln!(out, "{key} {}", u8::from(all_sleeping));
+                }
+                "flare_first_response_median_seconds" => {
+                    let mut w_sum = 0.0f64;
+                    let mut w_tot = 0.0f64;
+                    let mut pos_sum = 0.0f64;
+                    let mut pos_cnt = 0usize;
+                    for i in 0..n {
+                        if let Some(med) = first_resp_median_per_backend[i] {
+                            let s = first_resp_samples_per_backend[i].unwrap_or(0.0);
+                            if s > 0.0 {
+                                w_sum += med * s;
+                                w_tot += s;
+                            }
+                            if med > 0.0 {
+                                pos_sum += med;
+                                pos_cnt += 1;
+                            }
+                        }
+                    }
+                    let val = if w_tot > 0.0 {
+                        w_sum / w_tot
+                    } else if pos_cnt > 0 {
+                        pos_sum / pos_cnt as f64
+                    } else {
+                        0.0
+                    };
+                    let _ = writeln!(out, "{key} {}", clean_f64(val));
+                }
+                _ if is_max_metric(family) => {
+                    if acc.all_int {
+                        let _ = writeln!(out, "{key} {}", acc.int_max);
+                    } else {
+                        let _ = writeln!(out, "{key} {}", clean_f64(acc.float_max));
+                    }
+                }
+                _ => {
+                    if acc.all_int {
+                        let _ = writeln!(out, "{key} {}", acc.int_sum);
+                    } else {
+                        let _ = writeln!(out, "{key} {}", clean_f64(acc.float_sum));
+                    }
+                }
+            }
+        }
+    }
+
+    out.push_str("# HELP flare_proxy_healthy_backends Number of healthy backends aggregated into this metrics scrape.\n");
+    out.push_str("# TYPE flare_proxy_healthy_backends gauge\n");
+    let _ = writeln!(out, "flare_proxy_healthy_backends {n}");
+
+    out
+}
+
+const JSON_CONSTANT_KEYS: [&str; 5] = [
+    "page_tokens",
+    "learned_drafter",
+    "decode_weight_bytes",
+    "input_decoded_source_capacity",
+    "input_cache_staging_limit",
+];
+
+fn sum_json_numbers(a: &serde_json::Number, b: &serde_json::Number) -> serde_json::Number {
+    if let (Some(ua), Some(ub)) = (a.as_u64(), b.as_u64())
+        && let Some(sum) = ua.checked_add(ub)
+    {
+        return serde_json::Number::from(sum);
+    }
+    if let (Some(ia), Some(ib)) = (a.as_i64(), b.as_i64())
+        && let Some(sum) = ia.checked_add(ib)
+    {
+        return serde_json::Number::from(sum);
+    }
+    // Mixed signed/unsigned exact integer path via i128.
+    let a_int = a
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| a.as_u64().map(i128::from));
+    let b_int = b
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| b.as_u64().map(i128::from));
+    if let (Some(ia), Some(ib)) = (a_int, b_int)
+        && let Some(sum) = ia.checked_add(ib)
+    {
+        if sum >= 0 && sum <= u64::MAX as i128 {
+            return serde_json::Number::from(sum as u64);
+        }
+        if sum >= i64::MIN as i128 && sum <= i64::MAX as i128 {
+            return serde_json::Number::from(sum as i64);
+        }
+    }
+    let fa = a.as_f64().unwrap_or(0.0);
+    let fb = b.as_f64().unwrap_or(0.0);
+    serde_json::Number::from_f64(clean_f64(fa + fb)).unwrap_or_else(|| serde_json::Number::from(0))
+}
+
+fn merge_json_value(existing: serde_json::Value, incoming: serde_json::Value) -> serde_json::Value {
+    match (existing, incoming) {
+        (serde_json::Value::Number(a), serde_json::Value::Number(b)) => {
+            serde_json::Value::Number(sum_json_numbers(&a, &b))
+        }
+        (serde_json::Value::Bool(a), serde_json::Value::Bool(b)) => serde_json::Value::Bool(a || b),
+        (serde_json::Value::Object(mut a), serde_json::Value::Object(b)) => {
+            for (k, v) in b {
+                if let Some(prev) = a.remove(&k) {
+                    a.insert(k, merge_json_value(prev, v));
+                } else {
+                    a.insert(k, v);
+                }
+            }
+            serde_json::Value::Object(a)
+        }
+        (serde_json::Value::Null, other) => other,
+        (existing, _) => existing,
+    }
+}
+
+/// Generic drop-in aggregator for native Flare `GET /metrics?format=json` payloads.
+pub fn aggregate_json_metrics(payloads: &[serde_json::Value]) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    if payloads.is_empty() {
+        out.insert(
+            "proxy_healthy_backends".to_owned(),
+            serde_json::Value::from(0usize),
+        );
+        return serde_json::Value::Object(out);
+    }
+
+    let mut has_first_response = false;
+    let mut fr_samples: u64 = 0;
+    let mut fr_weighted_num: f64 = 0.0;
+    let mut fr_weighted_den: f64 = 0.0;
+    let mut fr_window_seconds: Option<serde_json::Value> = None;
+    let mut fr_capacity: u64 = 0;
+    let mut fr_truncated = false;
+
+    let mut has_sleep = false;
+    let mut all_sleeping = true;
+    let mut sleep_levels: Vec<serde_json::Value> = Vec::new();
+
+    for payload in payloads {
+        let Some(obj) = payload.as_object() else {
+            continue;
+        };
+
+        if let Some(fr) = obj.get("first_response").and_then(|v| v.as_object()) {
+            has_first_response = true;
+            let s = fr.get("samples").and_then(|v| v.as_u64()).unwrap_or(0);
+            fr_samples = fr_samples.saturating_add(s);
+            if s > 0
+                && let Some(med) = fr.get("median_seconds").and_then(|v| v.as_f64())
+                && med.is_finite()
+            {
+                fr_weighted_num += med * s as f64;
+                fr_weighted_den += s as f64;
+            }
+            if fr_window_seconds.is_none() {
+                fr_window_seconds = fr.get("window_seconds").cloned();
+            }
+            let cap = fr.get("capacity").and_then(|v| v.as_u64()).unwrap_or(0);
+            fr_capacity = fr_capacity.saturating_add(cap);
+            if fr
+                .get("truncated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                fr_truncated = true;
+            }
+        }
+
+        if let Some(sl) = obj.get("sleep").and_then(|v| v.as_object()) {
+            has_sleep = true;
+            let sleeping = sl
+                .get("is_sleeping")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !sleeping {
+                all_sleeping = false;
+            }
+            sleep_levels.push(sl.get("level").cloned().unwrap_or(serde_json::Value::Null));
+        } else {
+            all_sleeping = false;
+        }
+
+        for (k, v) in obj {
+            if k == "first_response" || k == "sleep" || k == "proxy_healthy_backends" {
+                continue;
+            }
+            if JSON_CONSTANT_KEYS.contains(&k.as_str()) {
+                out.entry(k.clone()).or_insert_with(|| v.clone());
+                continue;
+            }
+            if let Some(prev) = out.remove(k) {
+                out.insert(k.clone(), merge_json_value(prev, v.clone()));
+            } else {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    if has_first_response {
+        let median_seconds = if fr_samples == 0 || fr_weighted_den <= 0.0 {
+            0.0
+        } else {
+            clean_f64(fr_weighted_num / fr_weighted_den)
+        };
+        let mut fr_map = serde_json::Map::new();
+        fr_map.insert(
+            "median_seconds".to_owned(),
+            serde_json::json!(median_seconds),
+        );
+        fr_map.insert("samples".to_owned(), serde_json::Value::from(fr_samples));
+        if let Some(ws) = fr_window_seconds {
+            fr_map.insert("window_seconds".to_owned(), ws);
+        }
+        fr_map.insert("capacity".to_owned(), serde_json::Value::from(fr_capacity));
+        fr_map.insert(
+            "truncated".to_owned(),
+            serde_json::Value::Bool(fr_truncated),
+        );
+        out.insert(
+            "first_response".to_owned(),
+            serde_json::Value::Object(fr_map),
+        );
+    }
+
+    if has_sleep {
+        let agreed_level = if let Some(first) = sleep_levels.first() {
+            if sleep_levels.len() == payloads.len() && sleep_levels.iter().all(|lv| lv == first) {
+                first.clone()
+            } else {
+                serde_json::Value::Null
+            }
+        } else {
+            serde_json::Value::Null
+        };
+        let mut sl_map = serde_json::Map::new();
+        sl_map.insert(
+            "is_sleeping".to_owned(),
+            serde_json::Value::Bool(all_sleeping),
+        );
+        sl_map.insert("level".to_owned(), agreed_level);
+        out.insert("sleep".to_owned(), serde_json::Value::Object(sl_map));
+    }
+
+    out.insert(
+        "proxy_healthy_backends".to_owned(),
+        serde_json::Value::from(payloads.len()),
+    );
+    serde_json::Value::Object(out)
+}
+
+#[inline]
+fn float_to_u64(v: f64) -> u64 {
+    if !v.is_finite() || v <= 0.0 {
+        0
+    } else if v >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        v.round() as u64
+    }
+}
+
+/// Cached `/v1/models` payload & extracted model IDs for a backend.
+#[derive(Debug, Clone, Default)]
+pub struct ModelsCache {
+    pub raw_payload: Option<serde_json::Value>,
+    pub model_ids: Vec<String>,
+}
+
+/// Lock-free atomic snapshot of per-backend telemetry read on every scheduling decision.
+#[derive(Debug, Clone, Serialize)]
+pub struct TelemetrySnapshot {
+    pub health: HealthState,
+    pub consecutive_failures: u32,
+    pub last_scrape_unix_ms: u64,
+    pub max_concurrency: usize,
+    pub recent_preemptions: u64,
+    pub recent_host_cache_refusals: u64,
+    pub completions_total: u64,
+    pub scrape_completions_baseline: u64,
+    pub flare: FlareMetrics,
+}
+
+/// Wait-free atomic telemetry store per backend.
+pub struct AtomicTelemetry {
+    health: AtomicU8,
+    consecutive_failures: AtomicU32,
+    last_scrape_unix_ms: AtomicU64,
+    max_concurrency: AtomicUsize,
+    completions_total: AtomicU64,
+    scrape_completions_baseline: AtomicU64,
+    scraped: AtomicBool,
+    active_requests: AtomicU64,
+    pending_requests: AtomicU64,
+    parked_requests: AtomicU64,
+    swapped_requests: AtomicU64,
+    free_request_slots: AtomicU64,
+    http_inflight_requests: AtomicU64,
+    http_request_capacity: AtomicU64,
+    kv_cache_usage_ratio_bits: AtomicU64,
+    free_kv_tokens: AtomicU64,
+    total_kv_tokens: AtomicU64,
+    cached_kv_tokens: AtomicU64,
+    reserved_kv_pages: AtomicU64,
+    sleeping: AtomicBool,
+    preemptions_total: AtomicU64,
+    recent_preemptions: AtomicU64,
+    generated_tokens_last_minute: AtomicU64,
+    cache_hits_total: AtomicU64,
+    cache_lookups_total: AtomicU64,
+    cache_reused_tokens_total: AtomicU64,
+    host_cache_inbound_waiting: AtomicU64,
+    host_cache_pool_refusal_drops_total: AtomicU64,
+    recent_host_cache_refusals: AtomicU64,
+    models: RwLock<ModelsCache>,
+    raw_prometheus: RwLock<Option<String>>,
+}
+
+impl Default for AtomicTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AtomicTelemetry {
+    pub fn new() -> Self {
+        Self {
+            health: AtomicU8::new(HealthState::Healthy as u8),
+            consecutive_failures: AtomicU32::new(0),
+            last_scrape_unix_ms: AtomicU64::new(0),
+            max_concurrency: AtomicUsize::new(0),
+            completions_total: AtomicU64::new(0),
+            scrape_completions_baseline: AtomicU64::new(0),
+            scraped: AtomicBool::new(false),
+            active_requests: AtomicU64::new(0),
+            pending_requests: AtomicU64::new(0),
+            parked_requests: AtomicU64::new(0),
+            swapped_requests: AtomicU64::new(0),
+            free_request_slots: AtomicU64::new(0),
+            http_inflight_requests: AtomicU64::new(0),
+            http_request_capacity: AtomicU64::new(0),
+            kv_cache_usage_ratio_bits: AtomicU64::new(0.0f64.to_bits()),
+            free_kv_tokens: AtomicU64::new(0),
+            total_kv_tokens: AtomicU64::new(0),
+            cached_kv_tokens: AtomicU64::new(0),
+            reserved_kv_pages: AtomicU64::new(0),
+            sleeping: AtomicBool::new(false),
+            preemptions_total: AtomicU64::new(0),
+            recent_preemptions: AtomicU64::new(0),
+            generated_tokens_last_minute: AtomicU64::new(0),
+            cache_hits_total: AtomicU64::new(0),
+            cache_lookups_total: AtomicU64::new(0),
+            cache_reused_tokens_total: AtomicU64::new(0),
+            host_cache_inbound_waiting: AtomicU64::new(0),
+            host_cache_pool_refusal_drops_total: AtomicU64::new(0),
+            recent_host_cache_refusals: AtomicU64::new(0),
+            models: RwLock::new(ModelsCache::default()),
+            raw_prometheus: RwLock::new(None),
+        }
+    }
+
+    #[inline]
+    pub fn health(&self) -> HealthState {
+        HealthState::from_u8(self.health.load(Ordering::Acquire))
+    }
+
+    pub fn set_health(&self, state: HealthState) {
+        self.health.store(state as u8, Ordering::Release);
+        if state != HealthState::Unhealthy {
+            self.consecutive_failures.store(0, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn completions_total(&self) -> u64 {
+        self.completions_total.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn record_router_completion(&self) -> u64 {
+        self.completions_total.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Apply freshly scraped `FlareMetrics` atomically using the current completion counter
+    /// as baseline. Returns true if health transitioned.
+    pub fn update_flare_metrics(&self, m: &FlareMetrics) -> bool {
+        let baseline = self.completions_total();
+        self.update_flare_metrics_with_baseline(m, baseline)
+    }
+
+    /// Apply freshly scraped `FlareMetrics` atomically along with the router completion
+    /// counter captured *before* the scrape started. Returns true if health transitioned.
+    pub fn update_flare_metrics_with_baseline(
+        &self,
+        m: &FlareMetrics,
+        scrape_completions_baseline: u64,
+    ) -> bool {
+        let prev_preempt = self
+            .preemptions_total
+            .swap(m.preemptions_total, Ordering::AcqRel);
+        let delta = m.preemptions_total.saturating_sub(prev_preempt);
+        self.recent_preemptions.store(delta, Ordering::Release);
+
+        let prev_refusals = self
+            .host_cache_pool_refusal_drops_total
+            .swap(m.host_cache_pool_refusal_drops_total, Ordering::AcqRel);
+        let refusal_delta = m
+            .host_cache_pool_refusal_drops_total
+            .saturating_sub(prev_refusals);
+        self.recent_host_cache_refusals
+            .store(refusal_delta, Ordering::Release);
+        self.host_cache_inbound_waiting
+            .store(m.host_cache_inbound_waiting, Ordering::Release);
+
+        self.active_requests
+            .store(m.active_requests, Ordering::Release);
+        self.pending_requests
+            .store(m.pending_requests, Ordering::Release);
+        self.parked_requests
+            .store(m.parked_requests, Ordering::Release);
+        self.swapped_requests
+            .store(m.swapped_requests, Ordering::Release);
+        self.free_request_slots
+            .store(m.free_request_slots, Ordering::Release);
+        self.http_inflight_requests
+            .store(m.http_inflight_requests, Ordering::Release);
+        self.http_request_capacity
+            .store(m.http_request_capacity, Ordering::Release);
+        self.kv_cache_usage_ratio_bits
+            .store(m.kv_cache_usage_ratio.to_bits(), Ordering::Release);
+        self.free_kv_tokens
+            .store(m.free_kv_tokens, Ordering::Release);
+        self.total_kv_tokens
+            .store(m.total_kv_tokens, Ordering::Release);
+        self.cached_kv_tokens
+            .store(m.cached_kv_tokens, Ordering::Release);
+        self.reserved_kv_pages
+            .store(m.reserved_kv_pages, Ordering::Release);
+        self.sleeping.store(m.sleeping, Ordering::Release);
+        self.generated_tokens_last_minute
+            .store(m.generated_tokens_last_minute, Ordering::Release);
+        self.cache_hits_total
+            .store(m.cache_hits_total, Ordering::Release);
+        self.cache_lookups_total
+            .store(m.cache_lookups_total, Ordering::Release);
+        self.cache_reused_tokens_total
+            .store(m.cache_reused_tokens_total, Ordering::Release);
+        self.scraped.store(m.scraped, Ordering::Release);
+        self.last_scrape_unix_ms
+            .store(now_unix_ms(), Ordering::Release);
+        self.consecutive_failures.store(0, Ordering::Release);
+        // Publish baseline AFTER active/slot/http counters so Acquire/Release pairing
+        // guarantees any reader observing the new baseline also observes the new counters.
+        self.scrape_completions_baseline
+            .store(scrape_completions_baseline, Ordering::Release);
+
+        let next = if m.sleeping {
+            HealthState::Sleeping
+        } else {
+            HealthState::Healthy
+        };
+        let prev = HealthState::from_u8(self.health.swap(next as u8, Ordering::AcqRel));
+        prev != next
+    }
+
+    /// Mark a generic OpenAI backend (without `/metrics`) healthy after a successful probe.
+    pub fn mark_generic_healthy(&self) -> bool {
+        self.scraped.store(false, Ordering::Release);
+        self.sleeping.store(false, Ordering::Release);
+        self.last_scrape_unix_ms
+            .store(now_unix_ms(), Ordering::Release);
+        self.consecutive_failures.store(0, Ordering::Release);
+        let prev = HealthState::from_u8(
+            self.health
+                .swap(HealthState::Healthy as u8, Ordering::AcqRel),
+        );
+        prev != HealthState::Healthy
+    }
+
+    /// Increment consecutive poll failures and transition to `Unhealthy` once `threshold` is reached.
+    pub fn record_poll_failure(&self, threshold: u32) -> bool {
+        let fails = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+        if fails >= threshold.max(1) {
+            let prev = HealthState::from_u8(
+                self.health
+                    .swap(HealthState::Unhealthy as u8, Ordering::AcqRel),
+            );
+            return prev != HealthState::Unhealthy;
+        }
+        false
+    }
+
+    /// Immediately mark backend unhealthy on a live upstream connection failure.
+    pub fn mark_unhealthy_now(&self) {
+        self.health
+            .store(HealthState::Unhealthy as u8, Ordering::Release);
+    }
+
+    /// Update cached `/v1/models` payload and auto-detect `flare.max_concurrency`.
+    pub fn update_models(&self, payload: serde_json::Value) {
+        let mut ids = Vec::new();
+        let mut detected_conc = 0usize;
+        if let Some(items) = payload.get("data").and_then(|v| v.as_array()) {
+            for item in items {
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                    ids.push(id.to_owned());
+                }
+                if detected_conc == 0
+                    && let Some(mc) = item
+                        .get("flare")
+                        .and_then(|f| f.get("max_concurrency"))
+                        .and_then(|v| v.as_u64())
+                {
+                    detected_conc = mc as usize;
+                }
+            }
+        }
+        if detected_conc > 0 {
+            self.max_concurrency.store(detected_conc, Ordering::Release);
+        }
+        if let Ok(mut guard) = self.models.write() {
+            guard.raw_payload = Some(payload);
+            guard.model_ids = ids;
+        }
+    }
+
+    pub fn set_max_concurrency(&self, max_conc: usize) {
+        self.max_concurrency.store(max_conc, Ordering::Release);
+    }
+
+    pub fn models_cache(&self) -> ModelsCache {
+        self.models.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn update_raw_prometheus(&self, text: String) {
+        if let Ok(mut guard) = self.raw_prometheus.write() {
+            *guard = Some(text);
+        }
+    }
+
+    pub fn raw_prometheus(&self) -> Option<String> {
+        self.raw_prometheus.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn serves_model(&self, model: &str) -> Option<bool> {
+        let guard = self.models.read().ok()?;
+        if guard.model_ids.is_empty() {
+            return None;
+        }
+        Some(guard.model_ids.iter().any(|m| m == model))
+    }
+
+    pub fn snapshot(&self) -> TelemetrySnapshot {
+        // Load baseline BEFORE scraped gauges so Acquire/Release pairing with
+        // `update_flare_metrics_with_baseline` ensures a new baseline is never paired
+        // with older `active_requests`/`free_request_slots`/`http_inflight_requests`.
+        let scrape_completions_baseline = self.scrape_completions_baseline.load(Ordering::Acquire);
+        let completions_total = self.completions_total.load(Ordering::Acquire);
+        TelemetrySnapshot {
+            health: self.health(),
+            consecutive_failures: self.consecutive_failures.load(Ordering::Acquire),
+            last_scrape_unix_ms: self.last_scrape_unix_ms.load(Ordering::Acquire),
+            max_concurrency: self.max_concurrency.load(Ordering::Acquire),
+            recent_preemptions: self.recent_preemptions.load(Ordering::Acquire),
+            recent_host_cache_refusals: self.recent_host_cache_refusals.load(Ordering::Acquire),
+            completions_total,
+            scrape_completions_baseline,
+            flare: FlareMetrics {
+                scraped: self.scraped.load(Ordering::Acquire),
+                active_requests: self.active_requests.load(Ordering::Acquire),
+                pending_requests: self.pending_requests.load(Ordering::Acquire),
+                parked_requests: self.parked_requests.load(Ordering::Acquire),
+                swapped_requests: self.swapped_requests.load(Ordering::Acquire),
+                free_request_slots: self.free_request_slots.load(Ordering::Acquire),
+                http_inflight_requests: self.http_inflight_requests.load(Ordering::Acquire),
+                http_request_capacity: self.http_request_capacity.load(Ordering::Acquire),
+                kv_cache_usage_ratio: f64::from_bits(
+                    self.kv_cache_usage_ratio_bits.load(Ordering::Acquire),
+                ),
+                free_kv_tokens: self.free_kv_tokens.load(Ordering::Acquire),
+                total_kv_tokens: self.total_kv_tokens.load(Ordering::Acquire),
+                cached_kv_tokens: self.cached_kv_tokens.load(Ordering::Acquire),
+                reserved_kv_pages: self.reserved_kv_pages.load(Ordering::Acquire),
+                sleeping: self.sleeping.load(Ordering::Acquire),
+                preemptions_total: self.preemptions_total.load(Ordering::Acquire),
+                generated_tokens_last_minute: self
+                    .generated_tokens_last_minute
+                    .load(Ordering::Acquire),
+                cache_hits_total: self.cache_hits_total.load(Ordering::Acquire),
+                cache_lookups_total: self.cache_lookups_total.load(Ordering::Acquire),
+                cache_reused_tokens_total: self.cache_reused_tokens_total.load(Ordering::Acquire),
+                host_cache_inbound_waiting: self.host_cache_inbound_waiting.load(Ordering::Acquire),
+                host_cache_pool_refusal_drops_total: self
+                    .host_cache_pool_refusal_drops_total
+                    .load(Ordering::Acquire),
+            },
+        }
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Perform one `/metrics` + optional `/v1/models` poll against a single backend.
+pub async fn poll_backend_once(
+    client: &HttpClient,
+    backend: &BackendNode,
+    fetch_models: bool,
+    unhealthy_threshold: u32,
+    probe_timeout: Duration,
+) {
+    let metrics_url = format!("{}/metrics", backend.url);
+    let mut metrics_ok = false;
+    let mut transitioned = false;
+
+    let comp_before = backend.telemetry.completions_total();
+    if let Some((status, body)) = http_get_bytes(client, &metrics_url, "*/*", probe_timeout).await
+        && status.is_success()
+    {
+        let text = String::from_utf8_lossy(&body);
+        let parsed = parse_flare_metrics(&text);
+        if parsed.scraped {
+            backend.telemetry.update_raw_prometheus(text.into_owned());
+            transitioned = backend
+                .telemetry
+                .update_flare_metrics_with_baseline(&parsed, comp_before);
+            metrics_ok = true;
+        }
+    }
+
+    // Fetch `/v1/models` on startup, health transitions, periodic refresh, or generic fallback.
+    if fetch_models || transitioned || !metrics_ok {
+        let models_url = format!("{}/v1/models", backend.url);
+        if let Some((status, body)) =
+            http_get_bytes(client, &models_url, "*/*", probe_timeout).await
+            && status.is_success()
+        {
+            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
+                backend.telemetry.update_models(json);
+            }
+            if !metrics_ok {
+                backend.telemetry.mark_generic_healthy();
+            }
+            return;
+        }
+        if !metrics_ok {
+            // Final lightweight probe on `/health` for generic servers without `/v1/models`.
+            let health_url = format!("{}/health", backend.url);
+            if let Some((status, _)) =
+                http_get_bytes(client, &health_url, "*/*", probe_timeout).await
+                && status.is_success()
+            {
+                backend.telemetry.mark_generic_healthy();
+                return;
+            }
+            backend.telemetry.record_poll_failure(unhealthy_threshold);
+        }
+    }
+}
+
+/// Fetch raw UTF-8 text from an upstream backend endpoint with a custom `Accept` header.
+pub async fn fetch_backend_text(
+    client: &HttpClient,
+    url: &str,
+    accept: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let (status, bytes) = http_get_bytes(client, url, accept, timeout).await?;
+    if !status.is_success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn http_get_bytes(
+    client: &HttpClient,
+    url: &str,
+    accept: &str,
+    timeout: Duration,
+) -> Option<(http::StatusCode, Bytes)> {
+    let req = Request::builder()
+        .method("GET")
+        .uri(url)
+        .header("accept", accept)
+        .body(Full::new(Bytes::new()))
+        .ok()?;
+    let resp = tokio::time::timeout(timeout, client.request(req))
+        .await
+        .ok()?
+        .ok()?;
+    let status = resp.status();
+    let collected = tokio::time::timeout(timeout, resp.into_body().collect())
+        .await
+        .ok()?
+        .ok()?;
+    Some((status, collected.to_bytes()))
+}
+
+/// Spawn one background scraper task per backend.
+pub fn spawn_scrapers(
+    client: HttpClient,
+    backends: Vec<Arc<BackendNode>>,
+    interval: Duration,
+    unhealthy_threshold: u32,
+) -> Vec<JoinHandle<()>> {
+    if interval.is_zero() {
+        return Vec::new();
+    }
+    let probe_timeout = interval.clamp(Duration::from_millis(500), Duration::from_secs(3));
+    let models_every_ticks: u64 = (5_000 / interval.as_millis().max(1) as u64).max(1);
+
+    backends
+        .into_iter()
+        .map(|backend| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                // Initial immediate poll with `/v1/models`.
+                poll_backend_once(&client, &backend, true, unhealthy_threshold, probe_timeout)
+                    .await;
+                let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await; // consume immediate first tick
+                let mut tick_count: u64 = 0;
+                loop {
+                    ticker.tick().await;
+                    tick_count = tick_count.wrapping_add(1);
+                    let fetch_models = tick_count.is_multiple_of(models_every_ticks);
+                    poll_backend_once(
+                        &client,
+                        &backend,
+                        fetch_models,
+                        unhealthy_threshold,
+                        probe_timeout,
+                    )
+                    .await;
+                }
+            })
+        })
+        .collect()
+}

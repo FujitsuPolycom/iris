@@ -1,0 +1,1695 @@
+use std::collections::HashSet;
+
+use iris::metrics::{
+    AtomicTelemetry, FlareMetrics, HealthState, aggregate_json_metrics,
+    aggregate_prometheus_metrics, parse_flare_metrics,
+};
+use iris::prefix::{BLOCK_BYTES, PrefixIndex, extract_request_prefix};
+use iris::router::{
+    BackendSpec, RouteReason, Router, RouterConfig, RoutingPolicy, parse_backend_spec,
+    parse_model_alias, rewrite_alias_request,
+};
+
+fn two_specs() -> Vec<BackendSpec> {
+    vec![
+        parse_backend_spec("pair-a=http://127.0.0.1:9001", 0).unwrap(),
+        parse_backend_spec("pair-b=http://127.0.0.1:9002", 1).unwrap(),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Prefix extraction & bounded LRU tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prefix_chat_multiturn_chaining_and_short_anchors() {
+    // Long multi-turn (> 256B blocks)
+    let sys = "S".repeat(600);
+    let turn1 = serde_json::json!({
+        "model": "test-model",
+        "messages": [
+            {"role": "system", "content": sys},
+            {"role": "user", "content": "Turn one prompt with enough text to span a block."}
+        ]
+    });
+    let turn2 = serde_json::json!({
+        "model": "test-model",
+        "messages": [
+            {"role": "system", "content": sys},
+            {"role": "user", "content": "Turn one prompt with enough text to span a block."},
+            {"role": "assistant", "content": "Turn one assistant response."},
+            {"role": "user", "content": "Turn two follow-up question."}
+        ]
+    });
+
+    let a1 = extract_request_prefix(&serde_json::to_vec(&turn1).unwrap());
+    let a2 = extract_request_prefix(&serde_json::to_vec(&turn2).unwrap());
+    assert!(a1.blocks.len() >= 2);
+    assert!(a2.blocks.len() >= a1.blocks.len());
+    assert_eq!(a1.blocks[0], a2.blocks[0]);
+    assert_eq!(a1.blocks[1], a2.blocks[1]);
+
+    let idx = PrefixIndex::new(1024);
+    idx.record(&a1, 0);
+    let matches = idx.match_backends(&a2, 2);
+    assert!(matches[0].matched_blocks >= 2);
+    assert_eq!(matches[1].matched_blocks, 0);
+    assert!(matches[0].estimated_uncached_tokens < matches[1].estimated_uncached_tokens);
+
+    // Short multi-turn (< 256B total) sticks via message-boundary anchor.
+    let short1 = serde_json::json!({
+        "model": "test-model",
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Code is 42."}
+        ]
+    });
+    let short2 = serde_json::json!({
+        "model": "test-model",
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Code is 42."},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": "Repeat code?"}
+        ]
+    });
+    let s1 = extract_request_prefix(&serde_json::to_vec(&short1).unwrap());
+    let s2 = extract_request_prefix(&serde_json::to_vec(&short2).unwrap());
+    assert!(s1.total_bytes < BLOCK_BYTES);
+    idx.record(&s1, 1);
+    let sm = idx.match_backends(&s2, 2);
+    assert_eq!(sm[0].matched_blocks, 0);
+    assert!(sm[1].matched_blocks >= 1);
+}
+
+#[test]
+fn prefix_tools_reasoning_and_image_base64_compact_hashing() {
+    let base64_img_a = format!("data:image/png;base64,{}", "A".repeat(256 * 1024));
+    let base64_img_b = format!("data:image/png;base64,{}", "B".repeat(256 * 1024));
+
+    let body_a = serde_json::json!({
+        "model": "vision-model",
+        "reasoning_effort": "high",
+        "tools": [{"type": "function", "function": {"name": "search", "parameters": {"b": 2, "a": 1}}}],
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe this image in detail."},
+                {"type": "image_url", "image_url": {"url": base64_img_a}}
+            ]
+        }]
+    });
+    // Same semantics, reordered keys inside `tools` parameters!
+    let body_a_reordered = serde_json::json!({
+        "model": "vision-model",
+        "reasoning": {"effort": "high"},
+        "tools": [{"function": {"parameters": {"a": 1, "b": 2}, "name": "search"}, "type": "function"}],
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe this image in detail."},
+                {"type": "image_url", "image_url": {"url": base64_img_a}}
+            ]
+        }]
+    });
+    let body_b = serde_json::json!({
+        "model": "vision-model",
+        "reasoning_effort": "high",
+        "tools": [{"type": "function", "function": {"name": "search", "parameters": {"a": 1, "b": 2}}}],
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe this image in detail."},
+                {"type": "image_url", "image_url": {"url": base64_img_b}}
+            ]
+        }]
+    });
+
+    let pa = extract_request_prefix(&serde_json::to_vec(&body_a).unwrap());
+    let pa2 = extract_request_prefix(&serde_json::to_vec(&body_a_reordered).unwrap());
+    let pb = extract_request_prefix(&serde_json::to_vec(&body_b).unwrap());
+
+    // Canonical buffer stays tiny (< 256 bytes) — never copied the 256 KiB base64 payload!
+    assert!(
+        pa.total_bytes < 256,
+        "canonical size was {}",
+        pa.total_bytes
+    );
+    assert!(pa.estimated_tokens >= 256);
+    assert_eq!(pa.anchors, pa2.anchors);
+    assert_ne!(pa.anchors, pb.anchors);
+}
+
+#[test]
+fn prefix_completions_and_responses_endpoints() {
+    let comp = serde_json::json!({
+        "model": "m1",
+        "prompt": "X".repeat(600)
+    });
+    let pc = extract_request_prefix(&serde_json::to_vec(&comp).unwrap());
+    assert_eq!(pc.model.as_deref(), Some("m1"));
+    assert_eq!(pc.blocks.len(), 2);
+
+    let resp = serde_json::json!({
+        "model": "m2",
+        "instructions": "You are a Rust compiler expert.",
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "Y".repeat(520)}]}
+        ]
+    });
+    let pr = extract_request_prefix(&serde_json::to_vec(&resp).unwrap());
+    assert_eq!(pr.model.as_deref(), Some("m2"));
+    assert!(pr.blocks.len() >= 2);
+}
+
+#[test]
+fn prefix_lru_deterministic_eviction() {
+    let idx = PrefixIndex::new(3);
+    let make = |ch: char| {
+        let body = serde_json::json!({
+            "model": "m",
+            "prompt": ch.to_string().repeat(BLOCK_BYTES)
+        });
+        extract_request_prefix(&serde_json::to_vec(&body).unwrap())
+    };
+    let a = make('A');
+    let b = make('B');
+    let c = make('C');
+    let d = make('D');
+
+    idx.record(&a, 0);
+    idx.record(&b, 0);
+    idx.record(&c, 0);
+    assert_eq!(idx.len(), 3);
+
+    // Promote `a` so `b` becomes least recently used.
+    idx.record(&a, 0);
+    // Insert `d` -> must evict `b`, keeping `a`, `c`, `d`.
+    idx.record(&d, 1);
+    assert_eq!(idx.len(), 3);
+
+    assert_eq!(idx.match_backends(&a, 2)[0].matched_blocks, 1);
+    assert_eq!(idx.match_backends(&b, 2)[0].matched_blocks, 0);
+    assert_eq!(idx.match_backends(&c, 2)[0].matched_blocks, 1);
+    assert_eq!(idx.match_backends(&d, 2)[1].matched_blocks, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Zero-regex Flare 0.8.0 Prometheus parser tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_real_flare_080_metrics_fixture() {
+    let fixture = r#"
+# HELP flare_active_requests Active decoding/prefilling requests.
+# TYPE flare_active_requests gauge
+flare_http_requests_total{api="chat"} 171
+flare_generated_tokens_total 59409
+flare_cache_lookups_total 171
+flare_cache_hits_total 100
+flare_cache_reused_tokens_total 5268397
+flare_preemptions_total 3
+flare_active_requests 4
+flare_free_request_slots 28
+flare_pending_requests 1
+flare_swapped_requests 2
+flare_parked_requests 1
+flare_total_kv_tokens 1630208
+flare_free_kv_tokens 367744
+flare_cached_kv_tokens 402304
+flare_reserved_kv_pages 64
+flare_kv_cache_usage_ratio 0.425
+flare_http_inflight_requests 5
+flare_http_request_capacity 160
+flare_generated_tokens_last_minute 12345 1700000000000
+flare_sleeping 0
+flare_host_cache_inbound_waiting 5
+flare_host_cache_pool_refusal_drops_total{reason="pool_full"} 3
+flare_host_cache_pool_refusal_drops_total{reason="bandwidth_cap"} 4
+flare_ignored_metric{label="a } b"} NaN
+"#;
+
+    let m = parse_flare_metrics(fixture);
+    assert!(m.scraped);
+    assert_eq!(m.active_requests, 4);
+    assert_eq!(m.pending_requests, 1);
+    assert_eq!(m.parked_requests, 1);
+    assert_eq!(m.swapped_requests, 2);
+    assert_eq!(m.free_request_slots, 28);
+    assert_eq!(m.http_inflight_requests, 5);
+    assert_eq!(m.http_request_capacity, 160);
+    assert!((m.kv_cache_usage_ratio - 0.425).abs() < 1e-9);
+    assert_eq!(m.free_kv_tokens, 367744);
+    assert_eq!(m.total_kv_tokens, 1630208);
+    assert_eq!(m.cached_kv_tokens, 402304);
+    assert_eq!(m.reserved_kv_pages, 64);
+    assert!(!m.sleeping);
+    assert_eq!(m.preemptions_total, 3);
+    assert_eq!(m.generated_tokens_last_minute, 12345);
+    assert_eq!(m.cache_hits_total, 100);
+    assert_eq!(m.cache_lookups_total, 171);
+    assert_eq!(m.cache_reused_tokens_total, 5268397);
+    assert_eq!(m.host_cache_inbound_waiting, 5);
+    assert_eq!(m.host_cache_pool_refusal_drops_total, 7);
+
+    let tel = AtomicTelemetry::new();
+    assert!(!tel.update_flare_metrics(&m)); // Healthy -> Healthy
+    assert_eq!(tel.health(), HealthState::Healthy);
+    assert_eq!(tel.snapshot().recent_host_cache_refusals, 7);
+    assert_eq!(tel.snapshot().flare.host_cache_inbound_waiting, 5);
+
+    // Subsequent scrape with identical cumulative refusal counter yields 0 delta.
+    assert!(!tel.update_flare_metrics(&m));
+    assert_eq!(tel.snapshot().recent_host_cache_refusals, 0);
+
+    let mut sleeping_m = m.clone();
+    sleeping_m.sleeping = true;
+    assert!(tel.update_flare_metrics(&sleeping_m)); // Healthy -> Sleeping
+    assert_eq!(tel.health(), HealthState::Sleeping);
+
+    // Consecutive poll failure threshold
+    assert!(!tel.record_poll_failure(3));
+    assert!(!tel.record_poll_failure(3));
+    assert!(tel.record_poll_failure(3));
+    assert_eq!(tel.health(), HealthState::Unhealthy);
+
+    // Generic fallback recovery
+    assert!(tel.mark_generic_healthy());
+    assert_eq!(tel.health(), HealthState::Healthy);
+    assert!(!tel.snapshot().flare.scraped);
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler tests + Selene intake-pressure awareness + RAII drop guard
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scheduler_multiturn_prefix_stickiness() {
+    let router = Router::new(two_specs(), RouterConfig::default()).unwrap();
+    let sys = "You are a specialized code reviewer. ".repeat(20);
+    let t1 = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "system", "content": sys}, {"role": "user", "content": "Hello"}]
+        }))
+        .unwrap(),
+    );
+
+    let lease1 = router.acquire(Some(t1), 0).unwrap();
+    let home_idx = lease1.backend_idx();
+    lease1.mark_first_byte();
+    lease1.mark_completed();
+    drop(lease1);
+
+    let t2 = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": sys},
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Hi there!"},
+                {"role": "user", "content": "Follow-up turn"}
+            ]
+        }))
+        .unwrap(),
+    );
+    let lease2 = router.acquire(Some(t2), 0).unwrap();
+    assert_eq!(lease2.backend_idx(), home_idx);
+    assert_eq!(lease2.reason(), RouteReason::PrefixHit);
+    lease2.mark_completed();
+}
+
+#[test]
+fn scheduler_soft_pd_steers_short_away_from_64k_prefill_and_returns_after_ttft() {
+    let cfg = RouterConfig {
+        policy: RoutingPolicy::SoftPd,
+        shared_selene: false,
+        prefill_busy_threshold: 4096,
+        ..Default::default()
+    };
+    let router = Router::new(two_specs(), cfg).unwrap();
+
+    // Warm a short session prefix onto backend 0 first.
+    let sys = "Shared warm system prompt. ".repeat(30);
+    let warm_t1 = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "system", "content": sys}, {"role": "user", "content": "Init"}]
+        }))
+        .unwrap(),
+    );
+    let l0 = router.acquire(Some(warm_t1), 0).unwrap();
+    assert_eq!(l0.backend_idx(), 0);
+    l0.mark_first_byte();
+    l0.mark_completed();
+    drop(l0);
+
+    // Dispatch a huge 64K-token prompt (~256 KiB) onto backend 0 (it hasn't hit TTFT yet!).
+    let huge_prompt = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "prompt": "Z".repeat(262_144)
+        }))
+        .unwrap(),
+    );
+    assert!(huge_prompt.estimated_tokens >= 65_000);
+    // Exclude backend 1 so huge prompt lands on backend 0 (our sticky backend).
+    let huge_lease = router.acquire(Some(huge_prompt), 1u64 << 1).unwrap();
+    assert_eq!(huge_lease.backend_idx(), 0);
+    assert!(router.backends()[0].inflight_prefill_tokens() >= 65_000);
+
+    // Now a short interactive follow-up for the warm session arrives while backend 0 is mid-64K-prefill!
+    let short_followup = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": sys},
+                {"role": "user", "content": "Init"},
+                {"role": "assistant", "content": "Ready."},
+                {"role": "user", "content": "Quick question!"}
+            ]
+        }))
+        .unwrap(),
+    );
+    let steered = router.acquire(Some(short_followup.clone()), 0).unwrap();
+    assert_eq!(
+        steered.backend_idx(),
+        1,
+        "Short request must steer off prefilling backend 0 onto idle backend 1"
+    );
+    assert_eq!(steered.reason(), RouteReason::SoftPd);
+    steered.mark_completed();
+    drop(steered);
+
+    // Backend 0 produces its first SSE token (TTFT!) -> releases inflight_prefill_tokens!
+    huge_lease.mark_first_byte();
+    assert_eq!(router.backends()[0].inflight_prefill_tokens(), 0);
+
+    // Now another follow-up arrives: backend 0 is no longer prefilling, so it returns to sticky backend 0!
+    let returned = router.acquire(Some(short_followup), 0).unwrap();
+    assert_eq!(returned.backend_idx(), 0);
+    assert_eq!(returned.reason(), RouteReason::PrefixHit);
+    returned.mark_completed();
+    huge_lease.mark_completed();
+}
+
+#[test]
+fn scheduler_sleeping_backend_avoidance_and_fallback() {
+    let router = Router::new(two_specs(), RouterConfig::default()).unwrap();
+    router.backends()[0]
+        .telemetry
+        .set_health(HealthState::Sleeping);
+    router.backends()[1]
+        .telemetry
+        .set_health(HealthState::Healthy);
+
+    // Always picks awake backend 1.
+    for _ in 0..4 {
+        let lease = router.acquire(None, 0).unwrap();
+        assert_eq!(lease.backend_idx(), 1);
+        assert_eq!(lease.reason(), RouteReason::LeastLoaded);
+        lease.mark_completed();
+    }
+
+    // If ALL backends are sleeping, falls back cleanly instead of returning 503.
+    router.backends()[1]
+        .telemetry
+        .set_health(HealthState::Sleeping);
+    let lease = router.acquire(None, 0).unwrap();
+    assert_eq!(lease.reason(), RouteReason::Fallback);
+    lease.mark_completed();
+
+    // Unhealthy backends are strictly excluded.
+    router.backends()[0]
+        .telemetry
+        .set_health(HealthState::Unhealthy);
+    router.backends()[1]
+        .telemetry
+        .set_health(HealthState::Unhealthy);
+    assert!(router.acquire(None, 0).is_none());
+}
+
+#[test]
+fn scheduler_avoids_kv_queue_slot_and_preemption_pressure() {
+    let router = Router::new(two_specs(), RouterConfig::default()).unwrap();
+
+    let clean = FlareMetrics {
+        scraped: true,
+        free_request_slots: 32,
+        kv_cache_usage_ratio: 0.10,
+        ..Default::default()
+    };
+
+    // Case 1: High KV + pending queue on backend 0 -> picks backend 1.
+    let pressured = FlareMetrics {
+        scraped: true,
+        active_requests: 1,
+        pending_requests: 3,
+        free_request_slots: 31,
+        kv_cache_usage_ratio: 0.92,
+        ..Default::default()
+    };
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics(&pressured);
+    router.backends()[1].telemetry.update_flare_metrics(&clean);
+    let l1 = router.acquire(None, 0).unwrap();
+    assert_eq!(l1.backend_idx(), 1);
+    l1.mark_completed();
+    drop(l1);
+
+    // Case 2: Slot saturation (`free_request_slots == 0`) on backend 1 -> picks backend 0.
+    let saturated = FlareMetrics {
+        scraped: true,
+        active_requests: 32,
+        free_request_slots: 0,
+        kv_cache_usage_ratio: 0.50,
+        ..Default::default()
+    };
+    router.backends()[0].telemetry.update_flare_metrics(&clean);
+    router.backends()[1]
+        .telemetry
+        .update_flare_metrics(&saturated);
+    let l2 = router.acquire(None, 0).unwrap();
+    assert_eq!(l2.backend_idx(), 0);
+    l2.mark_completed();
+    drop(l2);
+
+    // Case 3: Preemption pressure on backend 0 -> picks backend 1.
+    let preempting = FlareMetrics {
+        scraped: true,
+        free_request_slots: 32,
+        kv_cache_usage_ratio: 0.10,
+        preemptions_total: 4,
+        ..Default::default()
+    };
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics(&preempting);
+    router.backends()[1].telemetry.update_flare_metrics(&clean);
+    let l3 = router.acquire(None, 0).unwrap();
+    assert_eq!(l3.backend_idx(), 1);
+    l3.mark_completed();
+}
+
+#[test]
+fn scheduler_avoids_selene_intake_backpressure() {
+    let router = Router::new(two_specs(), RouterConfig::default()).unwrap();
+
+    let clean = FlareMetrics {
+        scraped: true,
+        free_request_slots: 32,
+        kv_cache_usage_ratio: 0.10,
+        ..Default::default()
+    };
+
+    // Case 1: Backend 0 has Selene host-cache inbound waiting -> routes to freer backend 1.
+    let waiting_b0 = FlareMetrics {
+        host_cache_inbound_waiting: 4,
+        ..clean.clone()
+    };
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics(&waiting_b0);
+    router.backends()[1].telemetry.update_flare_metrics(&clean);
+    for _ in 0..3 {
+        let l = router.acquire(None, 0).unwrap();
+        assert_eq!(
+            l.backend_idx(),
+            1,
+            "backend with Selene inbound_waiting must yield to freer peer"
+        );
+        l.mark_completed();
+    }
+
+    // Case 2: Backend 1 suffers recent Selene pool refusal drops -> routes to freer backend 0.
+    let refusing_b1 = FlareMetrics {
+        host_cache_pool_refusal_drops_total: 6,
+        ..clean.clone()
+    };
+    router.backends()[0].telemetry.update_flare_metrics(&clean);
+    router.backends()[1]
+        .telemetry
+        .update_flare_metrics(&refusing_b1);
+    assert_eq!(
+        router.backends()[1]
+            .telemetry
+            .snapshot()
+            .recent_host_cache_refusals,
+        6
+    );
+    for _ in 0..3 {
+        let l = router.acquire(None, 0).unwrap();
+        assert_eq!(
+            l.backend_idx(),
+            0,
+            "backend with recent Selene pool refusal drops must yield to freer peer"
+        );
+        l.mark_completed();
+    }
+
+    // Case 3: Refusal counter plateaus on next scrape -> delta drops to 0, penalty clears.
+    router.backends()[1]
+        .telemetry
+        .update_flare_metrics(&refusing_b1);
+    assert_eq!(
+        router.backends()[1]
+            .telemetry
+            .snapshot()
+            .recent_host_cache_refusals,
+        0
+    );
+    // Give backend 0 slight active load so backend 1 is clearly preferred again.
+    let busy_b0 = FlareMetrics {
+        active_requests: 1,
+        ..clean
+    };
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics(&busy_b0);
+    let recovered = router.acquire(None, 0).unwrap();
+    assert_eq!(recovered.backend_idx(), 1);
+    recovered.mark_completed();
+}
+
+// ---------------------------------------------------------------------------
+// Model alias parsing & request rewriting tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn model_alias_parsing_valid_and_invalid_inputs() {
+    // Plain alias without parameters.
+    let plain = parse_model_alias("fast=DeepSeek-V4.1-Flash").unwrap();
+    assert_eq!(plain.alias, "fast");
+    assert_eq!(plain.target_model, "DeepSeek-V4.1-Flash");
+    assert!(plain.core_parameters.is_empty());
+
+    // Alias with bool, int, negative float, positive float, and string parameters.
+    let rich = parse_model_alias(
+        "warmind=DeepSeek-V4.1-Flash?steering_scale=1.0,enable_thinking=true,draft=false,top_k=40,bias=-0.25,mode=balanced,nonfinite=NaN",
+    )
+    .unwrap();
+    assert_eq!(rich.alias, "warmind");
+    assert_eq!(rich.target_model, "DeepSeek-V4.1-Flash");
+    assert_eq!(
+        rich.core_parameters["steering_scale"],
+        serde_json::json!(1.0)
+    );
+    assert_eq!(
+        rich.core_parameters["enable_thinking"],
+        serde_json::json!(true)
+    );
+    assert_eq!(rich.core_parameters["draft"], serde_json::json!(false));
+    assert_eq!(rich.core_parameters["top_k"], serde_json::json!(40));
+    assert_eq!(rich.core_parameters["bias"], serde_json::json!(-0.25));
+    assert_eq!(rich.core_parameters["mode"], serde_json::json!("balanced"));
+    assert_eq!(rich.core_parameters["nonfinite"], serde_json::json!("NaN"));
+
+    // Invalid inputs cleanly rejected.
+    for bad in [
+        "",
+        "no-equals",
+        "=Target",
+        "alias=",
+        "alias=?k=1",
+        "alias=Target?",
+        "alias=Target?k=",
+        "alias=Target?=1",
+        "alias=Target?noequals",
+        "alias=Target?k=1,",
+        "alias?k=1",
+    ] {
+        assert!(
+            parse_model_alias(bad).is_err(),
+            "expected '{bad}' to be rejected"
+        );
+    }
+
+    // Duplicate alias names rejected by Router::new.
+    let dup_cfg = RouterConfig {
+        aliases: vec![
+            parse_model_alias("short=Model-A").unwrap(),
+            parse_model_alias("short=Model-B").unwrap(),
+        ],
+        ..Default::default()
+    };
+    assert!(Router::new(two_specs(), dup_cfg).is_err());
+}
+
+#[test]
+fn model_alias_rewrite_injects_defaults_preserves_overrides_and_passes_through() {
+    let aliases = vec![
+        parse_model_alias("warmind=DeepSeek-V4.1-Flash?steering_scale=1.0,top_k=40,strict=true")
+            .unwrap(),
+        parse_model_alias("plain=Plain-Target").unwrap(),
+    ];
+
+    // Fast path when aliases empty or body empty.
+    assert!(rewrite_alias_request(b"{\"model\":\"warmind\"}", &[]).is_none());
+    assert!(rewrite_alias_request(b"", &aliases).is_none());
+
+    // Non-matching model passes through unchanged (returns None).
+    let other_body = serde_json::to_vec(&serde_json::json!({
+        "model": "Unrelated-Model",
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    assert!(rewrite_alias_request(&other_body, &aliases).is_none());
+
+    // Plain alias rewrites model without creating an empty core_parameters object.
+    let plain_body = serde_json::to_vec(&serde_json::json!({
+        "model": "plain",
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let plain_rewritten = rewrite_alias_request(&plain_body, &aliases).unwrap();
+    let plain_val: serde_json::Value = serde_json::from_slice(&plain_rewritten).unwrap();
+    assert_eq!(plain_val["model"], "Plain-Target");
+    assert!(plain_val.get("core_parameters").is_none());
+
+    // Alias with defaults injects core_parameters when absent.
+    let inject_body = serde_json::to_vec(&serde_json::json!({
+        "model": "warmind",
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let injected = rewrite_alias_request(&inject_body, &aliases).unwrap();
+    let injected_val: serde_json::Value = serde_json::from_slice(&injected).unwrap();
+    assert_eq!(injected_val["model"], "DeepSeek-V4.1-Flash");
+    assert_eq!(injected_val["core_parameters"]["steering_scale"], 1.0);
+    assert_eq!(injected_val["core_parameters"]["top_k"], 40);
+    assert_eq!(injected_val["core_parameters"]["strict"], true);
+
+    // Caller-supplied core_parameters values always win; missing keys are filled in.
+    let override_body = serde_json::to_vec(&serde_json::json!({
+        "model": "warmind",
+        "core_parameters": {
+            "steering_scale": 0.25,
+            "custom": "keep"
+        },
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let overridden = rewrite_alias_request(&override_body, &aliases).unwrap();
+    let overridden_val: serde_json::Value = serde_json::from_slice(&overridden).unwrap();
+    assert_eq!(overridden_val["model"], "DeepSeek-V4.1-Flash");
+    assert_eq!(overridden_val["core_parameters"]["steering_scale"], 0.25);
+    assert_eq!(overridden_val["core_parameters"]["custom"], "keep");
+    assert_eq!(overridden_val["core_parameters"]["top_k"], 40);
+    assert_eq!(overridden_val["core_parameters"]["strict"], true);
+}
+
+#[test]
+fn scheduler_exact_50_50_split_on_cold_concurrent_bursts() {
+    for burst in [16usize, 32, 64] {
+        let router = Router::new(two_specs(), RouterConfig::default()).unwrap();
+        let mut leases = Vec::with_capacity(burst);
+        let mut counts = [0usize; 2];
+
+        for i in 0..burst {
+            let analysis = extract_request_prefix(
+                &serde_json::to_vec(&serde_json::json!({
+                    "model": "m",
+                    "prompt": format!("Unique cold prompt #{i} with fresh context")
+                }))
+                .unwrap(),
+            );
+            let lease = router.acquire(Some(analysis), 0).unwrap();
+            counts[lease.backend_idx()] += 1;
+            leases.push(lease);
+        }
+
+        assert_eq!(counts[0], burst / 2, "burst={burst} left imbalance");
+        assert_eq!(counts[1], burst / 2, "burst={burst} right imbalance");
+
+        for l in leases {
+            l.mark_completed();
+        }
+        assert_eq!(router.backends()[0].inflight_requests(), 0);
+        assert_eq!(router.backends()[1].inflight_requests(), 0);
+        assert_eq!(router.backends()[0].inflight_prefill_tokens(), 0);
+        assert_eq!(router.backends()[1].inflight_prefill_tokens(), 0);
+    }
+}
+
+#[test]
+fn scheduler_shared_selene_spillover_vs_local_stickiness() {
+    let sys = "Shared Selene prefix block ".repeat(40);
+    let req = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "system", "content": sys}, {"role": "user", "content": "Go"}]
+        }))
+        .unwrap(),
+    );
+
+    // Without --shared-selene: sticky backend 0 holds a busy request, second concurrent
+    // request with same prefix still sticks to backend 0 to preserve local VRAM KV.
+    let local_router = Router::new(
+        two_specs(),
+        RouterConfig {
+            shared_selene: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let warm = local_router.acquire(Some(req.clone()), 0).unwrap();
+    warm.mark_first_byte();
+    assert_eq!(warm.backend_idx(), 0);
+    let concurrent_local = local_router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(concurrent_local.backend_idx(), 0);
+    concurrent_local.mark_completed();
+    warm.mark_completed();
+    drop(concurrent_local);
+    drop(warm);
+
+    // With --shared-selene: idle sequential follow-up sticks to backend 0,
+    // while concurrent busy request spills cleanly onto idle backend 1!
+    let selene_router = Router::new(
+        two_specs(),
+        RouterConfig {
+            shared_selene: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let warm_s = selene_router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(warm_s.backend_idx(), 0);
+    warm_s.mark_first_byte();
+
+    // While backend 0 is busy (inflight=1 vs 0), second concurrent request spills to backend 1!
+    let spilled = selene_router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(spilled.backend_idx(), 1);
+    spilled.mark_completed();
+    drop(spilled);
+
+    // Once backend 0 finishes (idle 0 vs 0), sequential follow-up sticks back to backend 0!
+    warm_s.mark_completed();
+    drop(warm_s);
+    let sticky_idle = selene_router.acquire(Some(req), 0).unwrap();
+    assert_eq!(sticky_idle.backend_idx(), 0);
+    assert_eq!(sticky_idle.reason(), RouteReason::PrefixHit);
+    sticky_idle.mark_completed();
+}
+
+fn large_128k_shared_prefix_req() -> iris::prefix::PrefixAnalysis {
+    // 512 KiB (~131K estimated tokens, >= 2000 canonical 256B blocks -> matched_blocks >= 256,
+    // raw_credit == 30 + 50 + 256 * 0.25 = 144.0).
+    let sys = "Large shared 128K system context block. ".repeat(13_108);
+    let req = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": sys},
+                {"role": "user", "content": "Answer concisely."}
+            ]
+        }))
+        .unwrap(),
+    );
+    assert!(
+        req.blocks.len() >= 256,
+        "expected >= 256 blocks for 144.0 raw_credit, got {}",
+        req.blocks.len()
+    );
+    assert!(
+        req.estimated_tokens >= 128_000,
+        "expected >= 128K estimated tokens, got {}",
+        req.estimated_tokens
+    );
+    req
+}
+
+#[test]
+fn scheduler_max_prefix_imbalance_large_128k_prefix_splits_50_50() {
+    let req = large_128k_shared_prefix_req();
+
+    let configs = [
+        RouterConfig {
+            shared_selene: false,
+            max_prefix_imbalance: Some(1),
+            ..Default::default()
+        },
+        RouterConfig {
+            shared_selene: true,
+            max_prefix_imbalance: None,
+            ..Default::default()
+        },
+    ];
+
+    for cfg in configs {
+        assert_eq!(cfg.effective_max_prefix_imbalance(), 1);
+        let router = Router::new(two_specs(), cfg).unwrap();
+        assert_eq!(router.status_json()["max_prefix_imbalance"], 1);
+
+        // Warm backend 0 with the 128K prefix.
+        let warm = router.acquire(Some(req.clone()), 0).unwrap();
+        assert_eq!(warm.backend_idx(), 0);
+        warm.mark_first_byte();
+        warm.mark_completed();
+        drop(warm);
+
+        // Verify backend 0 has >= 256 matched blocks and backend 1 is still cold.
+        let m = router.prefix_index().match_backends(&req, 2);
+        assert!(m[0].matched_blocks >= 256);
+        assert_eq!(m[1].matched_blocks, 0);
+
+        // Sequential C=1 stays 100% sticky on backend 0 with PrefixHit.
+        for _ in 0..4 {
+            let seq = router.acquire(Some(req.clone()), 0).unwrap();
+            assert_eq!(seq.backend_idx(), 0);
+            assert_eq!(seq.reason(), RouteReason::PrefixHit);
+            seq.mark_first_byte();
+            seq.mark_completed();
+            drop(seq);
+        }
+
+        // Concurrent bursts C=2, 4, 8, 16 split exact 50/50 even before mark_first_byte()
+        // commits the prefix to backend 1!
+        for burst in [2usize, 4, 8, 16] {
+            let mut leases = Vec::with_capacity(burst);
+            let mut counts = [0usize; 2];
+            for _ in 0..burst {
+                let lease = router.acquire(Some(req.clone()), 0).unwrap();
+                counts[lease.backend_idx()] += 1;
+                leases.push(lease);
+            }
+            assert_eq!(
+                counts,
+                [burst / 2, burst / 2],
+                "burst={burst} should split exact 50/50"
+            );
+            for l in leases {
+                l.mark_completed();
+            }
+            assert_eq!(router.backends()[0].inflight_requests(), 0);
+            assert_eq!(router.backends()[1].inflight_requests(), 0);
+            assert_eq!(router.backends()[0].inflight_prefill_tokens(), 0);
+            assert_eq!(router.backends()[1].inflight_prefill_tokens(), 0);
+        }
+    }
+}
+
+#[test]
+fn scheduler_max_prefix_imbalance_default_local_bounds_lead_and_splits_warmed() {
+    let req = large_128k_shared_prefix_req();
+    let cfg = RouterConfig {
+        shared_selene: false,
+        max_prefix_imbalance: None,
+        ..Default::default()
+    };
+    assert_eq!(cfg.effective_max_prefix_imbalance(), 2);
+
+    let router = Router::new(two_specs(), cfg).unwrap();
+    assert_eq!(router.status_json()["max_prefix_imbalance"], 2);
+
+    // Warm backend 0.
+    let warm = router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(warm.backend_idx(), 0);
+    warm.mark_first_byte();
+    warm.mark_completed();
+    drop(warm);
+
+    // C=2 sticks on backend 0 (1 vs 0 -> 2 vs 0), C=3 spills to backend 1 (2 vs 1).
+    let l1 = router.acquire(Some(req.clone()), 0).unwrap();
+    let l2 = router.acquire(Some(req.clone()), 0).unwrap();
+    let l3 = router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(l1.backend_idx(), 0);
+    assert_eq!(l2.backend_idx(), 0);
+    assert_eq!(l3.backend_idx(), 1);
+    l1.mark_completed();
+    l2.mark_completed();
+    l3.mark_completed();
+    drop(l1);
+    drop(l2);
+    drop(l3);
+
+    // Cold C=16 (before backend 1 commits prefix): bounded lead <= 2 -> 9+7 (never 15+1!).
+    {
+        let mut leases = Vec::with_capacity(16);
+        let mut counts = [0usize; 2];
+        for _ in 0..16 {
+            let lease = router.acquire(Some(req.clone()), 0).unwrap();
+            counts[lease.backend_idx()] += 1;
+            leases.push(lease);
+        }
+        assert_eq!(
+            counts,
+            [9, 7],
+            "cold C=16 with max_imbalance=2 must cap lead at <=2"
+        );
+        for l in leases {
+            l.mark_completed();
+        }
+    }
+
+    // Once spilled request 3 warms backend 1 via mark_first_byte(), C=16 splits exact 8+8!
+    {
+        let mut leases = Vec::with_capacity(16);
+        let mut counts = [0usize; 2];
+        for i in 0..16 {
+            let lease = router.acquire(Some(req.clone()), 0).unwrap();
+            counts[lease.backend_idx()] += 1;
+            if i == 2 {
+                assert_eq!(lease.backend_idx(), 1);
+                lease.mark_first_byte();
+            }
+            leases.push(lease);
+        }
+        assert_eq!(counts, [8, 8], "warmed C=16 must split exact 8+8");
+        for l in leases {
+            l.mark_completed();
+        }
+    }
+}
+
+#[test]
+fn scheduler_max_prefix_imbalance_zero_preserves_unlimited_stickiness() {
+    let req = large_128k_shared_prefix_req();
+    let cfg = RouterConfig {
+        shared_selene: false,
+        max_prefix_imbalance: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(cfg.effective_max_prefix_imbalance(), 0);
+
+    let router = Router::new(two_specs(), cfg).unwrap();
+    assert_eq!(router.status_json()["max_prefix_imbalance"], 0);
+
+    // Warm backend 0.
+    let warm = router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(warm.backend_idx(), 0);
+    warm.mark_first_byte();
+    warm.mark_completed();
+    drop(warm);
+
+    // With max_prefix_imbalance=0, raw_credit=144.0 beats load_cost=10*active for active=0..=14
+    // (15 requests pile onto backend 0 before 16th spills at 150.0 > 144.0).
+    let mut leases = Vec::with_capacity(16);
+    let mut counts = [0usize; 2];
+    for _ in 0..16 {
+        let lease = router.acquire(Some(req.clone()), 0).unwrap();
+        counts[lease.backend_idx()] += 1;
+        leases.push(lease);
+    }
+    assert_eq!(counts, [15, 1]);
+    for l in leases {
+        l.mark_completed();
+    }
+}
+
+#[test]
+fn raii_lease_drop_without_ttft_never_leaks_counters() {
+    let router = Router::new(two_specs(), RouterConfig::default()).unwrap();
+    let analysis = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "prompt": "A".repeat(4096)
+        }))
+        .unwrap(),
+    );
+    {
+        let lease = router.acquire(Some(analysis), 0).unwrap();
+        assert_eq!(router.backends()[0].inflight_requests(), 1);
+        assert!(router.backends()[0].inflight_prefill_tokens() >= 1024);
+        // Simulate abrupt disconnect / panic without calling mark_first_byte or mark_completed!
+        drop(lease);
+    }
+    assert_eq!(router.backends()[0].inflight_requests(), 0);
+    assert_eq!(router.backends()[0].inflight_prefill_tokens(), 0);
+    assert_eq!(
+        router.backends()[0]
+            .aborts_total
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn scheduler_stale_scrape_phantom_active_does_not_evict_c1_prefix_hit() {
+    let req = large_128k_shared_prefix_req();
+    let cfg = RouterConfig {
+        shared_selene: false,
+        max_prefix_imbalance: Some(1),
+        ..Default::default()
+    };
+    let router = Router::new(two_specs(), cfg).unwrap();
+
+    // Req 1 warms backend 0.
+    let lease1 = router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(lease1.backend_idx(), 0);
+    lease1.mark_first_byte();
+
+    // Simulate 500 ms background scrape while Req 1 is still active on backend 0.
+    let comp_before = router.backends()[0].telemetry.completions_total();
+    assert_eq!(comp_before, 0);
+    let active_1 = FlareMetrics {
+        scraped: true,
+        active_requests: 1,
+        free_request_slots: 31,
+        http_inflight_requests: 1,
+        http_request_capacity: 160,
+        ..Default::default()
+    };
+    let idle_0 = FlareMetrics {
+        scraped: true,
+        active_requests: 0,
+        free_request_slots: 32,
+        http_inflight_requests: 0,
+        http_request_capacity: 160,
+        ..Default::default()
+    };
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics_with_baseline(&active_1, comp_before);
+    router.backends()[1]
+        .telemetry
+        .update_flare_metrics_with_baseline(&idle_0, 0);
+
+    // Req 1 finishes and drops -> inflight=0, completions_total=1, scrape still stale (active=1).
+    lease1.mark_completed();
+    drop(lease1);
+    assert_eq!(router.backends()[0].inflight_requests(), 0);
+    assert_eq!(router.backends()[0].telemetry.completions_total(), 1);
+    assert_eq!(
+        router.backends()[0]
+            .telemetry
+            .snapshot()
+            .flare
+            .active_requests,
+        1
+    );
+
+    // Req 2 arrives immediately before any new scrape -> MUST stay on warm backend 0!
+    let lease2 = router.acquire(Some(req), 0).unwrap();
+    assert_eq!(
+        lease2.backend_idx(),
+        0,
+        "stale active_requests=1 must not evict C=1 prefix hit onto cold backend 1"
+    );
+    assert_eq!(lease2.reason(), RouteReason::PrefixHit);
+    lease2.mark_completed();
+}
+
+#[test]
+fn scheduler_inflight_scrape_race_after_completion_stays_sticky() {
+    let req = large_128k_shared_prefix_req();
+    let cfg = RouterConfig {
+        shared_selene: false,
+        max_prefix_imbalance: Some(1),
+        ..Default::default()
+    };
+    let router = Router::new(two_specs(), cfg).unwrap();
+
+    // Start Req 1 on backend 0 and commit prefix.
+    let lease1 = router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(lease1.backend_idx(), 0);
+    lease1.mark_first_byte();
+
+    // Background scrape begins BEFORE Req 1 finishes, capturing comp_before = 0.
+    let comp_before = router.backends()[0].telemetry.completions_total();
+    assert_eq!(comp_before, 0);
+
+    // Req 1 completes BEFORE the scrape response arrives -> completions_total becomes 1.
+    lease1.mark_completed();
+    drop(lease1);
+    assert_eq!(router.backends()[0].telemetry.completions_total(), 1);
+
+    // Delayed scrape response (which saw active_requests=1) now lands with comp_before=0.
+    let active_1 = FlareMetrics {
+        scraped: true,
+        active_requests: 1,
+        free_request_slots: 31,
+        http_inflight_requests: 1,
+        http_request_capacity: 160,
+        ..Default::default()
+    };
+    let idle_0 = FlareMetrics {
+        scraped: true,
+        active_requests: 0,
+        free_request_slots: 32,
+        http_inflight_requests: 0,
+        http_request_capacity: 160,
+        ..Default::default()
+    };
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics_with_baseline(&active_1, comp_before);
+    router.backends()[1]
+        .telemetry
+        .update_flare_metrics_with_baseline(&idle_0, 0);
+
+    // Req 2 arrives immediately -> MUST still stick on warm backend 0!
+    let lease2 = router.acquire(Some(req), 0).unwrap();
+    assert_eq!(
+        lease2.backend_idx(),
+        0,
+        "delayed in-flight scrape landing after completion must not evict warm backend 0"
+    );
+    assert_eq!(lease2.reason(), RouteReason::PrefixHit);
+    lease2.mark_completed();
+}
+
+#[test]
+fn scheduler_external_non_router_active_traffic_still_detected() {
+    let req = large_128k_shared_prefix_req();
+    let cfg = RouterConfig {
+        shared_selene: false,
+        max_prefix_imbalance: Some(1),
+        ..Default::default()
+    };
+    let router = Router::new(two_specs(), cfg).unwrap();
+
+    // Warm backend 0 first, then complete.
+    let warm = router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(warm.backend_idx(), 0);
+    warm.mark_first_byte();
+    warm.mark_completed();
+    drop(warm);
+
+    // Fresh scrape after completion observes external non-router active_requests = 2 on backend 0
+    // (completions_total == scrape_completions_baseline == 1).
+    let external_busy = FlareMetrics {
+        scraped: true,
+        active_requests: 2,
+        free_request_slots: 30,
+        http_inflight_requests: 2,
+        http_request_capacity: 160,
+        ..Default::default()
+    };
+    let idle_0 = FlareMetrics {
+        scraped: true,
+        active_requests: 0,
+        free_request_slots: 32,
+        http_inflight_requests: 0,
+        http_request_capacity: 160,
+        ..Default::default()
+    };
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics(&external_busy);
+    router.backends()[1].telemetry.update_flare_metrics(&idle_0);
+
+    let snap0 = router.backends()[0].telemetry.snapshot();
+    assert_eq!(snap0.completions_total, snap0.scrape_completions_baseline);
+
+    // Effective active is 2 on backend 0 vs 0 on backend 1 -> imbalance 2 >= 1 -> spills to backend 1.
+    let lease = router.acquire(Some(req), 0).unwrap();
+    assert_eq!(
+        lease.backend_idx(),
+        1,
+        "external non-router active traffic must still trigger spillover to idle backend 1"
+    );
+    lease.mark_completed();
+}
+
+#[test]
+fn scheduler_stale_scrape_saturation_clears_on_router_completion() {
+    let req = large_128k_shared_prefix_req();
+    let cfg = RouterConfig {
+        shared_selene: false,
+        max_prefix_imbalance: Some(0),
+        ..Default::default()
+    };
+    let router = Router::new(two_specs(), cfg).unwrap();
+    router.backends()[0].telemetry.set_max_concurrency(16);
+    router.backends()[1].telemetry.set_max_concurrency(32);
+
+    // Hold 16 router leases on backend 0 (first commits 128K prefix).
+    let mut b0_leases = Vec::with_capacity(16);
+    for i in 0..16 {
+        let lease = router.acquire(Some(req.clone()), 1u64 << 1).unwrap();
+        assert_eq!(lease.backend_idx(), 0);
+        if i == 0 {
+            lease.mark_first_byte();
+        }
+        b0_leases.push(lease);
+    }
+    assert_eq!(router.backends()[0].inflight_requests(), 16);
+
+    // Scrape backend 0 at full saturation (active=16, free_slots=0, http_inflight=80/80),
+    // and backend 1 busy at 16 active but NOT saturated.
+    let comp_before = router.backends()[0].telemetry.completions_total();
+    let saturated_b0 = FlareMetrics {
+        scraped: true,
+        active_requests: 16,
+        free_request_slots: 0,
+        http_inflight_requests: 80,
+        http_request_capacity: 80,
+        ..Default::default()
+    };
+    let busy_unsat_b1 = FlareMetrics {
+        scraped: true,
+        active_requests: 16,
+        free_request_slots: 16,
+        http_inflight_requests: 16,
+        http_request_capacity: 80,
+        ..Default::default()
+    };
+    router.backends()[0]
+        .telemetry
+        .update_flare_metrics_with_baseline(&saturated_b0, comp_before);
+    router.backends()[1]
+        .telemetry
+        .update_flare_metrics(&busy_unsat_b1);
+
+    // While all 16 leases remain held, backend 0 IS saturated -> routes to backend 1.
+    let while_full = router.acquire(Some(req.clone()), 0).unwrap();
+    assert_eq!(while_full.backend_idx(), 1);
+    while_full.mark_completed();
+    drop(while_full);
+    // Re-sync backend 1 scrape baseline so backend 1 still reflects active_requests=16.
+    router.backends()[1]
+        .telemetry
+        .update_flare_metrics(&busy_unsat_b1);
+
+    // Drop 1 lease on backend 0 -> router_inflight=15, completions_total increments by 1.
+    // Even before the next scrape arrives, phantom saturation must clear immediately!
+    let finished = b0_leases.pop().unwrap();
+    finished.mark_completed();
+    drop(finished);
+    assert_eq!(router.backends()[0].inflight_requests(), 15);
+
+    let next = router.acquire(Some(req), 0).unwrap();
+    assert_eq!(
+        next.backend_idx(),
+        0,
+        "dropping 1 lease must clear stale scrape saturation immediately"
+    );
+    assert_eq!(next.reason(), RouteReason::PrefixHit);
+    next.mark_completed();
+    drop(next);
+
+    for l in b0_leases {
+        l.mark_completed();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic Prometheus & JSON `/metrics` aggregation tests
+// ---------------------------------------------------------------------------
+
+fn assert_no_duplicate_headers_and_contiguous_families(prom: &str) {
+    let mut seen_type: HashSet<&str> = HashSet::new();
+    let mut seen_help: HashSet<&str> = HashSet::new();
+    let mut closed_families: HashSet<String> = HashSet::new();
+    let mut current_family: Option<String> = None;
+
+    for line in prom.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# TYPE ") {
+            let fam = rest.split_whitespace().next().unwrap();
+            assert!(
+                seen_type.insert(fam),
+                "duplicate # TYPE header for family {fam}\n{prom}"
+            );
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# HELP ") {
+            let fam = rest.split_whitespace().next().unwrap();
+            assert!(
+                seen_help.insert(fam),
+                "duplicate # HELP header for family {fam}\n{prom}"
+            );
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let metric_name = trimmed
+            .split(|c: char| c == '{' || c.is_whitespace())
+            .next()
+            .unwrap();
+        let fam = metric_name
+            .strip_suffix("_bucket")
+            .or_else(|| {
+                let base = metric_name.strip_suffix("_sum")?;
+                seen_type.contains(base).then_some(base)
+            })
+            .or_else(|| {
+                let base = metric_name.strip_suffix("_count")?;
+                seen_type.contains(base).then_some(base)
+            })
+            .unwrap_or(metric_name)
+            .to_owned();
+
+        if current_family.as_deref() != Some(fam.as_str()) {
+            assert!(
+                !closed_families.contains(&fam),
+                "non-contiguous family {fam} reappeared after closing\n{prom}"
+            );
+            if let Some(prev) = current_family.replace(fam) {
+                closed_families.insert(prev);
+            }
+        }
+    }
+}
+
+#[test]
+fn prometheus_aggregate_exact_i128_integer_precision() {
+    let b0 = "\
+# HELP flare_replay_gpu_nanoseconds_total GPU replay ns.\n\
+# TYPE flare_replay_gpu_nanoseconds_total counter\n\
+flare_replay_gpu_nanoseconds_total 1879272609505\n\
+# TYPE flare_huge_exact_counter counter\n\
+flare_huge_exact_counter 9007199254740993\n";
+
+    let b1 = "\
+# HELP flare_replay_gpu_nanoseconds_total GPU replay ns.\n\
+# TYPE flare_replay_gpu_nanoseconds_total counter\n\
+flare_replay_gpu_nanoseconds_total 2000000000000\n\
+# TYPE flare_huge_exact_counter counter\n\
+flare_huge_exact_counter 2\n";
+
+    let out = aggregate_prometheus_metrics(&[("b0", b0), ("b1", b1)]);
+    assert!(
+        out.contains("flare_replay_gpu_nanoseconds_total 3879272609505\n"),
+        "expected exact ns sum:\n{out}"
+    );
+    assert!(
+        out.contains("flare_huge_exact_counter 9007199254740995\n"),
+        "expected exact >2^53 integer sum without f64 rounding:\n{out}"
+    );
+    assert!(!out.contains("e+"));
+    assert!(!out.contains("E+"));
+    assert_no_duplicate_headers_and_contiguous_families(&out);
+}
+
+#[test]
+fn prometheus_aggregate_contiguous_grouping_new_labels_and_histograms() {
+    let b0 = "\
+# HELP flare_http_requests_total HTTP requests.\n\
+# TYPE flare_http_requests_total counter\n\
+flare_http_requests_total{api=\"chat\"} 10\n\
+# HELP flare_request_e2e_seconds Latency.\n\
+# TYPE flare_request_e2e_seconds histogram\n\
+flare_request_e2e_seconds_bucket{le=\"0.1\"} 4\n\
+flare_request_e2e_seconds_bucket{le=\"+Inf\"} 10\n\
+flare_request_e2e_seconds_sum 1.5\n\
+flare_request_e2e_seconds_count 10\n";
+
+    // Backend 1 introduces a brand-new label combo (`api="responses"`) and an extra bucket.
+    let b1 = "\
+# HELP flare_http_requests_total HTTP requests.\n\
+# TYPE flare_http_requests_total counter\n\
+flare_http_requests_total{api=\"chat\"} 15\n\
+flare_http_requests_total{api=\"responses\"} 7\n\
+# HELP flare_request_e2e_seconds Latency.\n\
+# TYPE flare_request_e2e_seconds histogram\n\
+flare_request_e2e_seconds_bucket{le=\"0.1\"} 6\n\
+flare_request_e2e_seconds_bucket{le=\"+Inf\"} 20\n\
+flare_request_e2e_seconds_sum 3.25\n\
+flare_request_e2e_seconds_count 20\n";
+
+    let out = aggregate_prometheus_metrics(&[("b0", b0), ("b1", b1)]);
+    assert_no_duplicate_headers_and_contiguous_families(&out);
+    assert!(out.contains("flare_http_requests_total{api=\"chat\"} 25\n"));
+    assert!(out.contains("flare_http_requests_total{api=\"responses\"} 7\n"));
+    assert!(out.contains("flare_request_e2e_seconds_bucket{le=\"0.1\"} 10\n"));
+    assert!(out.contains("flare_request_e2e_seconds_bucket{le=\"+Inf\"} 30\n"));
+    assert!(out.contains("flare_request_e2e_seconds_sum 4.75\n"));
+    assert!(out.contains("flare_request_e2e_seconds_count 30\n"));
+    assert!(out.contains("flare_proxy_healthy_backends 2\n"));
+}
+
+#[test]
+fn prometheus_aggregate_kv_ratio_pages_and_token_fallback() {
+    // Page-based exact ratio: ((100 + 50) + (300 + 50)) / (1000 + 1000) = 500 / 2000 = 0.25
+    let b0_pages = "\
+# TYPE flare_request_kv_pages gauge\n\
+flare_request_kv_pages 100\n\
+# TYPE flare_reserved_kv_pages gauge\n\
+flare_reserved_kv_pages 50\n\
+# TYPE flare_total_kv_pages gauge\n\
+flare_total_kv_pages 1000\n\
+# TYPE flare_kv_cache_usage_ratio gauge\n\
+flare_kv_cache_usage_ratio 0.15\n";
+
+    let b1_pages = "\
+# TYPE flare_request_kv_pages gauge\n\
+flare_request_kv_pages 300\n\
+# TYPE flare_reserved_kv_pages gauge\n\
+flare_reserved_kv_pages 50\n\
+# TYPE flare_total_kv_pages gauge\n\
+flare_total_kv_pages 1000\n\
+# TYPE flare_kv_cache_usage_ratio gauge\n\
+flare_kv_cache_usage_ratio 0.35\n";
+
+    let out_pages = aggregate_prometheus_metrics(&[("b0", b0_pages), ("b1", b1_pages)]);
+    assert!(
+        out_pages.contains("flare_kv_cache_usage_ratio 0.25\n"),
+        "expected page-computed ratio 0.25:\n{out_pages}"
+    );
+
+    // Token-weighted fallback when page metrics are absent:
+    // (0.2 * 1000 + 0.6 * 3000) / 4000 = 2000 / 4000 = 0.5
+    let b0_tok = "\
+flare_total_kv_tokens 1000\n\
+flare_kv_cache_usage_ratio 0.2\n";
+    let b1_tok = "\
+flare_total_kv_tokens 3000\n\
+flare_kv_cache_usage_ratio 0.6\n";
+
+    let out_tok = aggregate_prometheus_metrics(&[("b0", b0_tok), ("b1", b1_tok)]);
+    assert!(
+        out_tok.contains("flare_kv_cache_usage_ratio 0.5\n"),
+        "expected token-weighted ratio 0.5:\n{out_tok}"
+    );
+}
+
+#[test]
+fn prometheus_aggregate_sleeping_max_gauges_weighted_median_and_strip_router_metrics() {
+    let b0 = "\
+# TYPE flare_sleeping gauge\n\
+flare_sleeping 1\n\
+# TYPE flare_uptime_seconds gauge\n\
+flare_uptime_seconds 1200\n\
+# TYPE flare_kv_page_tokens gauge\n\
+flare_kv_page_tokens 128\n\
+# TYPE flare_speculative_draft_tokens gauge\n\
+flare_speculative_draft_tokens 5\n\
+# TYPE flare_decode_weight_bytes gauge\n\
+flare_decode_weight_bytes 4096\n\
+# TYPE flare_first_response_window_seconds gauge\n\
+flare_first_response_window_seconds 60\n\
+# TYPE flare_first_response_capacity gauge\n\
+flare_first_response_capacity 4096\n\
+# TYPE flare_first_response_truncated gauge\n\
+flare_first_response_truncated 0\n\
+# TYPE flare_host_cache_background_batch_bytes gauge\n\
+flare_host_cache_background_batch_bytes 4194304\n\
+# TYPE flare_constrained_max_inflight gauge\n\
+flare_constrained_max_inflight 8\n\
+# TYPE flare_host_cache_pool_inbound_bytes_per_second gauge\n\
+flare_host_cache_pool_inbound_bytes_per_second 5000000\n\
+# TYPE flare_input_decoded_source_capacity gauge\n\
+flare_input_decoded_source_capacity 49561600\n\
+# TYPE flare_input_cache_staging_limit gauge\n\
+flare_input_cache_staging_limit 28656912\n\
+# TYPE flare_first_response_samples gauge\n\
+flare_first_response_samples 10\n\
+# TYPE flare_first_response_median_seconds gauge\n\
+flare_first_response_median_seconds 0.2\n\
+# HELP iris_requests_total Chained iris metric.\n\
+# TYPE iris_requests_total counter\n\
+iris_requests_total{backend=\"old\"} 777\n\
+# HELP flare_router_requests_total Legacy router metric.\n\
+# TYPE flare_router_requests_total counter\n\
+flare_router_requests_total{backend=\"old\"} 999\n\
+# TYPE flare_proxy_healthy_backends gauge\n\
+flare_proxy_healthy_backends 99\n";
+
+    let b1 = "\
+# TYPE flare_sleeping gauge\n\
+flare_sleeping 0\n\
+# TYPE flare_uptime_seconds gauge\n\
+flare_uptime_seconds 3600\n\
+# TYPE flare_kv_page_tokens gauge\n\
+flare_kv_page_tokens 128\n\
+# TYPE flare_speculative_draft_tokens gauge\n\
+flare_speculative_draft_tokens 5\n\
+# TYPE flare_decode_weight_bytes gauge\n\
+flare_decode_weight_bytes 8192\n\
+# TYPE flare_first_response_window_seconds gauge\n\
+flare_first_response_window_seconds 60\n\
+# TYPE flare_first_response_capacity gauge\n\
+flare_first_response_capacity 4096\n\
+# TYPE flare_first_response_truncated gauge\n\
+flare_first_response_truncated 1\n\
+# TYPE flare_host_cache_background_batch_bytes gauge\n\
+flare_host_cache_background_batch_bytes 8388608\n\
+# TYPE flare_constrained_max_inflight gauge\n\
+flare_constrained_max_inflight 12\n\
+# TYPE flare_host_cache_pool_inbound_bytes_per_second gauge\n\
+flare_host_cache_pool_inbound_bytes_per_second 9000000\n\
+# TYPE flare_input_decoded_source_capacity gauge\n\
+flare_input_decoded_source_capacity 49561600\n\
+# TYPE flare_input_cache_staging_limit gauge\n\
+flare_input_cache_staging_limit 28656912\n\
+# TYPE flare_first_response_samples gauge\n\
+flare_first_response_samples 30\n\
+# TYPE flare_first_response_median_seconds gauge\n\
+flare_first_response_median_seconds 0.6\n";
+
+    let out = aggregate_prometheus_metrics(&[("b0", b0), ("b1", b1)]);
+    assert_no_duplicate_headers_and_contiguous_families(&out);
+    assert!(out.contains("flare_sleeping 0\n"));
+    assert!(out.contains("flare_uptime_seconds 3600\n"));
+    assert!(out.contains("flare_kv_page_tokens 128\n"));
+    assert!(out.contains("flare_speculative_draft_tokens 5\n"));
+    assert!(out.contains("flare_decode_weight_bytes 8192\n"));
+    assert!(out.contains("flare_first_response_window_seconds 60\n"));
+    assert!(out.contains("flare_first_response_capacity 4096\n"));
+    assert!(out.contains("flare_first_response_truncated 1\n"));
+    assert!(out.contains("flare_host_cache_background_batch_bytes 8388608\n"));
+    assert!(out.contains("flare_constrained_max_inflight 12\n"));
+    assert!(out.contains("flare_host_cache_pool_inbound_bytes_per_second 9000000\n"));
+    assert!(out.contains("flare_input_decoded_source_capacity 49561600\n"));
+    assert!(out.contains("flare_input_cache_staging_limit 28656912\n"));
+    assert!(out.contains("flare_first_response_samples 40\n"));
+    // (0.2*10 + 0.6*30) / 40 = 0.5
+    assert!(out.contains("flare_first_response_median_seconds 0.5\n"));
+    // Upstream router metrics (both iris_* and legacy flare_router_*) stripped; proxy count emitted accurately as 2.
+    assert!(!out.contains("iris_requests_total"));
+    assert!(!out.contains("flare_router_requests_total"));
+    assert!(!out.contains("flare_proxy_healthy_backends 99"));
+    assert!(out.contains("flare_proxy_healthy_backends 2\n"));
+
+    // Both sleeping -> flare_sleeping 1
+    let all_sleep =
+        aggregate_prometheus_metrics(&[("b0", "flare_sleeping 1\n"), ("b1", "flare_sleeping 1\n")]);
+    assert!(all_sleep.contains("flare_sleeping 1\n"));
+
+    // Median positive mean fallback when samples == 0
+    let fallback_med = aggregate_prometheus_metrics(&[
+        (
+            "b0",
+            "flare_first_response_samples 0\nflare_first_response_median_seconds 0.25\n",
+        ),
+        (
+            "b1",
+            "flare_first_response_samples 0\nflare_first_response_median_seconds 0.75\n",
+        ),
+    ]);
+    assert!(fallback_med.contains("flare_first_response_median_seconds 0.5\n"));
+
+    let zero_med = aggregate_prometheus_metrics(&[
+        (
+            "b0",
+            "flare_first_response_samples 0\nflare_first_response_median_seconds 0\n",
+        ),
+        (
+            "b1",
+            "flare_first_response_samples 0\nflare_first_response_median_seconds 0\n",
+        ),
+    ]);
+    assert!(zero_med.contains("flare_first_response_median_seconds 0\n"));
+}
+
+#[test]
+fn json_metrics_aggregate_exact_ints_weighted_median_sleep_and_constants() {
+    let p0 = serde_json::json!({
+        "prefill_tokens": 1000,
+        "generated_tokens": 9007199254740993u64,
+        "total_pages": 19712,
+        "page_tokens": 128,
+        "learned_drafter": true,
+        "decode_weight_bytes": 1024,
+        "input_decoded_source_capacity": 49561600,
+        "input_cache_staging_limit": 28656912,
+        "some_flag": false,
+        "first_response": {
+            "median_seconds": 0.2,
+            "samples": 10,
+            "window_seconds": 60,
+            "capacity": 4096,
+            "truncated": false
+        },
+        "sleep": {
+            "is_sleeping": true,
+            "level": 1
+        }
+    });
+    let p1 = serde_json::json!({
+        "prefill_tokens": 2500,
+        "generated_tokens": 2u64,
+        "total_pages": 19611,
+        "page_tokens": 64,
+        "learned_drafter": false,
+        "decode_weight_bytes": 2048,
+        "input_decoded_source_capacity": 100,
+        "input_cache_staging_limit": 200,
+        "some_flag": true,
+        "first_response": {
+            "median_seconds": 0.6,
+            "samples": 30,
+            "window_seconds": 120,
+            "capacity": 4096,
+            "truncated": true
+        },
+        "sleep": {
+            "is_sleeping": false,
+            "level": null
+        }
+    });
+
+    let merged = aggregate_json_metrics(&[p0, p1]);
+    assert_eq!(merged["prefill_tokens"], 3500);
+    assert_eq!(merged["generated_tokens"], 9007199254740995u64);
+    assert_eq!(merged["total_pages"], 39323);
+    // Constant keys kept from first backend.
+    assert_eq!(merged["page_tokens"], 128);
+    assert_eq!(merged["learned_drafter"], true);
+    assert_eq!(merged["decode_weight_bytes"], 1024);
+    assert_eq!(merged["input_decoded_source_capacity"], 49561600);
+    assert_eq!(merged["input_cache_staging_limit"], 28656912);
+    // Non-constant bool OR'd.
+    assert_eq!(merged["some_flag"], true);
+    // first_response
+    assert_eq!(merged["first_response"]["samples"], 40);
+    assert!((merged["first_response"]["median_seconds"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    assert_eq!(merged["first_response"]["window_seconds"], 60);
+    assert_eq!(merged["first_response"]["capacity"], 8192);
+    assert_eq!(merged["first_response"]["truncated"], true);
+    // sleep AND + disagreeing level -> null
+    assert_eq!(merged["sleep"]["is_sleeping"], false);
+    assert!(merged["sleep"]["level"].is_null());
+    assert_eq!(merged["proxy_healthy_backends"], 2);
+
+    // Sleep agreement: both sleeping at level 2 -> true, level 2
+    let s0 = serde_json::json!({
+        "first_response": {
+            "median_seconds": null,
+            "samples": 0,
+            "window_seconds": 60,
+            "capacity": 4096,
+            "truncated": false
+        },
+        "sleep": { "is_sleeping": true, "level": 2 }
+    });
+    let s1 = serde_json::json!({
+        "first_response": {
+            "median_seconds": null,
+            "samples": 0,
+            "window_seconds": 60,
+            "capacity": 4096,
+            "truncated": false
+        },
+        "sleep": { "is_sleeping": true, "level": 2 }
+    });
+    let merged_sleep = aggregate_json_metrics(&[s0, s1]);
+    assert_eq!(merged_sleep["sleep"]["is_sleeping"], true);
+    assert_eq!(merged_sleep["sleep"]["level"], 2);
+    assert_eq!(merged_sleep["first_response"]["samples"], 0);
+    assert_eq!(merged_sleep["first_response"]["median_seconds"], 0.0);
+    assert_eq!(merged_sleep["proxy_healthy_backends"], 2);
+
+    // Sleep level disagreement while both sleeping -> level: null
+    let d0 = serde_json::json!({ "sleep": { "is_sleeping": true, "level": 1 } });
+    let d1 = serde_json::json!({ "sleep": { "is_sleeping": true, "level": 2 } });
+    let merged_disagree = aggregate_json_metrics(&[d0, d1]);
+    assert_eq!(merged_disagree["sleep"]["is_sleeping"], true);
+    assert!(merged_disagree["sleep"]["level"].is_null());
+}

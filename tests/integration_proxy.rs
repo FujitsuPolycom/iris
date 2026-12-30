@@ -1,0 +1,1172 @@
+use std::collections::HashSet;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
+use http::{Method, Request, Response, StatusCode};
+use http_body::{Body, Frame};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, mpsc};
+
+use iris::proxy::{HEADER_ROUTER_BACKEND, HEADER_ROUTER_REASON, ProxyConfig, ProxyState, serve};
+use iris::router::{Router, RouterConfig, RoutingPolicy, parse_backend_spec, parse_model_alias};
+
+struct ChannelBody {
+    rx: mpsc::Receiver<Bytes>,
+}
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(bytes)) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+            Poll::Ready(None) => Poll::Ready(None),
+        }
+    }
+}
+
+struct MockBackend {
+    addr: SocketAddr,
+    alive: Arc<AtomicBool>,
+    requests_seen: Arc<AtomicUsize>,
+    active_metric: Arc<AtomicU64>,
+    track_live_active: Arc<AtomicBool>,
+    chunk2_delay_ms: Arc<AtomicU64>,
+    gate_first_chunk: Arc<Notify>,
+    gate_second_chunk: Arc<Notify>,
+    use_gates: Arc<AtomicBool>,
+    last_chat_body: Arc<Mutex<Option<serde_json::Value>>>,
+    shutdown: Arc<Notify>,
+}
+
+impl MockBackend {
+    async fn start(name: &str, max_concurrency: u64, active_metric: u64) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let requests_seen = Arc::new(AtomicUsize::new(0));
+        let active_metric = Arc::new(AtomicU64::new(active_metric));
+        let track_live_active = Arc::new(AtomicBool::new(false));
+        let chunk2_delay_ms = Arc::new(AtomicU64::new(0));
+        let gate_first_chunk = Arc::new(Notify::new());
+        let gate_second_chunk = Arc::new(Notify::new());
+        let use_gates = Arc::new(AtomicBool::new(false));
+        let last_chat_body = Arc::new(Mutex::new(None));
+        let shutdown = Arc::new(Notify::new());
+
+        let name = name.to_owned();
+        let alive_c = Arc::clone(&alive);
+        let reqs_c = Arc::clone(&requests_seen);
+        let active_c = Arc::clone(&active_metric);
+        let track_c = Arc::clone(&track_live_active);
+        let delay_c = Arc::clone(&chunk2_delay_ms);
+        let g1_c = Arc::clone(&gate_first_chunk);
+        let g2_c = Arc::clone(&gate_second_chunk);
+        let ug_c = Arc::clone(&use_gates);
+        let last_body_c = Arc::clone(&last_chat_body);
+        let shut_c = Arc::clone(&shutdown);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shut_c.notified() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        if !alive_c.load(Ordering::Acquire) {
+                            drop(stream);
+                            continue;
+                        }
+                        let io = TokioIo::new(stream);
+                        let name = name.clone();
+                        let alive = Arc::clone(&alive_c);
+                        let reqs = Arc::clone(&reqs_c);
+                        let active = Arc::clone(&active_c);
+                        let track = Arc::clone(&track_c);
+                        let delay = Arc::clone(&delay_c);
+                        let g1 = Arc::clone(&g1_c);
+                        let g2 = Arc::clone(&g2_c);
+                        let ug = Arc::clone(&ug_c);
+                        let last_body = Arc::clone(&last_body_c);
+                        tokio::spawn(async move {
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let name = name.clone();
+                                let alive = Arc::clone(&alive);
+                                let reqs = Arc::clone(&reqs);
+                                let active = Arc::clone(&active);
+                                let track = Arc::clone(&track);
+                                let delay = Arc::clone(&delay);
+                                let g1 = Arc::clone(&g1);
+                                let g2 = Arc::clone(&g2);
+                                let ug = Arc::clone(&ug);
+                                let last_body = Arc::clone(&last_body);
+                                async move {
+                                    if !alive.load(Ordering::Acquire) {
+                                        return Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                                .body(ChannelBody { rx: mpsc::channel(1).1 })
+                                                .unwrap(),
+                                        );
+                                    }
+                                    let path = req.uri().path().to_owned();
+                                    let query = req.uri().query().unwrap_or("").to_owned();
+                                    let accept_json = req
+                                        .headers()
+                                        .get_all(ACCEPT)
+                                        .iter()
+                                        .any(|v| {
+                                            v.to_str()
+                                                .ok()
+                                                .is_some_and(|s| s.to_ascii_lowercase().contains("application/json"))
+                                        });
+                                    let body_bytes = req
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .map(|c| c.to_bytes())
+                                        .unwrap_or_default();
+
+                                    let (tx, rx) = mpsc::channel::<Bytes>(8);
+                                    match path.as_str() {
+                                        "/metrics" => {
+                                            let want_json = query.split('&').any(|p| p == "format=json") || accept_json;
+                                            if want_json {
+                                                let body = serde_json::json!({
+                                                    "prefill_tokens": 50000,
+                                                    "generated_tokens": 12000,
+                                                    "accepted_drafts": 4500,
+                                                    "draft_rounds": 3000,
+                                                    "total_pages": 10000,
+                                                    "free_pages": 5000,
+                                                    "request_kv_pages": 1000,
+                                                    "reserved_kv_pages": 200,
+                                                    "page_tokens": 128,
+                                                    "learned_drafter": true,
+                                                    "decode_weight_bytes": 0,
+                                                    "input_decoded_source_capacity": 49561600,
+                                                    "input_cache_staging_limit": 0,
+                                                    "first_response": {
+                                                        "median_seconds": 0.2,
+                                                        "samples": 10,
+                                                        "window_seconds": 60,
+                                                        "capacity": 4096,
+                                                        "truncated": false
+                                                    },
+                                                    "sleep": {
+                                                        "is_sleeping": false,
+                                                        "level": null
+                                                    }
+                                                });
+                                                let _ = tx.send(Bytes::from(serde_json::to_vec(&body).unwrap())).await;
+                                                return Ok(Response::builder()
+                                                    .status(StatusCode::OK)
+                                                    .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                                                    .body(ChannelBody { rx })
+                                                    .unwrap());
+                                            }
+                                            let active_val = active.load(Ordering::Acquire);
+                                            let body = format!(
+                                                "# HELP flare_active_requests Active requests.\n\
+                                                 # TYPE flare_active_requests gauge\n\
+                                                 flare_active_requests {active_val}\n\
+                                                 # TYPE flare_pending_requests gauge\n\
+                                                 flare_pending_requests 0\n\
+                                                 # TYPE flare_parked_requests gauge\n\
+                                                 flare_parked_requests 0\n\
+                                                 # TYPE flare_swapped_requests gauge\n\
+                                                 flare_swapped_requests 0\n\
+                                                 # TYPE flare_free_request_slots gauge\n\
+                                                 flare_free_request_slots {max_concurrency}\n\
+                                                 # TYPE flare_http_inflight_requests gauge\n\
+                                                 flare_http_inflight_requests {active_val}\n\
+                                                 # TYPE flare_http_request_capacity gauge\n\
+                                                 flare_http_request_capacity 160\n\
+                                                 # TYPE flare_request_kv_pages gauge\n\
+                                                 flare_request_kv_pages 1000\n\
+                                                 # TYPE flare_reserved_kv_pages gauge\n\
+                                                 flare_reserved_kv_pages 200\n\
+                                                 # TYPE flare_total_kv_pages gauge\n\
+                                                 flare_total_kv_pages 10000\n\
+                                                 # TYPE flare_free_kv_pages gauge\n\
+                                                 flare_free_kv_pages 5000\n\
+                                                 # TYPE flare_kv_cache_usage_ratio gauge\n\
+                                                 flare_kv_cache_usage_ratio 0.12\n\
+                                                 # TYPE flare_free_kv_tokens gauge\n\
+                                                 flare_free_kv_tokens 500000\n\
+                                                 # TYPE flare_total_kv_tokens gauge\n\
+                                                 flare_total_kv_tokens 1000000\n\
+                                                 # TYPE flare_cached_kv_tokens gauge\n\
+                                                 flare_cached_kv_tokens 250000\n\
+                                                 # TYPE flare_kv_page_tokens gauge\n\
+                                                 flare_kv_page_tokens 128\n\
+                                                 # TYPE flare_sleeping gauge\n\
+                                                 flare_sleeping 0\n\
+                                                 # TYPE flare_preemptions_total counter\n\
+                                                 flare_preemptions_total 0\n\
+                                                 # TYPE flare_generated_tokens_total counter\n\
+                                                 flare_generated_tokens_total 12000\n\
+                                                 # TYPE flare_generated_tokens_last_minute gauge\n\
+                                                 flare_generated_tokens_last_minute 1200\n\
+                                                 # TYPE flare_accepted_draft_tokens_total counter\n\
+                                                 flare_accepted_draft_tokens_total 4500\n\
+                                                 # TYPE flare_speculative_draft_tokens gauge\n\
+                                                 flare_speculative_draft_tokens 5\n\
+                                                 # TYPE flare_cache_hits_total counter\n\
+                                                 flare_cache_hits_total 40\n\
+                                                 # TYPE flare_cache_lookups_total counter\n\
+                                                 flare_cache_lookups_total 50\n\
+                                                 # TYPE flare_cache_reused_tokens_total counter\n\
+                                                 flare_cache_reused_tokens_total 80000\n"
+                                            );
+                                            let _ = tx.send(Bytes::from(body)).await;
+                                            Ok(Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"))
+                                                .body(ChannelBody { rx })
+                                                .unwrap())
+                                        }
+                                        "/v1/models" => {
+                                            let body = serde_json::json!({
+                                                "object": "list",
+                                                "data": [{
+                                                    "id": "NemoChonk-Test",
+                                                    "object": "model",
+                                                    "flare": {
+                                                        "max_concurrency": max_concurrency,
+                                                        "prefill_chunk_size": 8192
+                                                    }
+                                                }]
+                                            });
+                                            let _ = tx.send(Bytes::from(serde_json::to_vec(&body).unwrap())).await;
+                                            Ok(Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                                                .body(ChannelBody { rx })
+                                                .unwrap())
+                                        }
+                                        "/v1/chat/completions" | "/v1/completions" => {
+                                            if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                                                && let Ok(mut guard) = last_body.lock()
+                                            {
+                                                *guard = Some(parsed);
+                                            }
+                                            reqs.fetch_add(1, Ordering::AcqRel);
+                                            let gated = ug.load(Ordering::Acquire);
+                                            let track_live = track.load(Ordering::Acquire);
+                                            let d_ms = delay.load(Ordering::Acquire);
+                                            if track_live {
+                                                active.fetch_add(1, Ordering::AcqRel);
+                                            }
+                                            let backend_label = name.clone();
+                                            let active_task = Arc::clone(&active);
+                                            tokio::spawn(async move {
+                                                if gated {
+                                                    g1.notified().await;
+                                                }
+                                                let chunk1 = format!(
+                                                    "data: {{\"backend\":\"{backend_label}\",\"delta\":\"tok1\"}}\n\n"
+                                                );
+                                                if tx.send(Bytes::from(chunk1)).await.is_err() {
+                                                    if track_live {
+                                                        active_task.fetch_sub(1, Ordering::AcqRel);
+                                                    }
+                                                    return;
+                                                }
+                                                if gated {
+                                                    g2.notified().await;
+                                                }
+                                                if d_ms > 0 {
+                                                    tokio::time::sleep(Duration::from_millis(d_ms)).await;
+                                                }
+                                                let chunk2 = "data: [DONE]\n\n";
+                                                let _ = tx.send(Bytes::from_static(chunk2.as_bytes())).await;
+                                                if track_live {
+                                                    active_task.fetch_sub(1, Ordering::AcqRel);
+                                                }
+                                            });
+                                            Ok(Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"))
+                                                .body(ChannelBody { rx })
+                                                .unwrap())
+                                        }
+                                        "/v1/tokenize" => {
+                                            let _ = tx.send(Bytes::from(format!("{{\"tokens\":[1,2,3],\"backend\":\"{name}\"}}"))).await;
+                                            Ok(Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                                                .body(ChannelBody { rx })
+                                                .unwrap())
+                                        }
+                                        _ => Ok(Response::builder()
+                                            .status(StatusCode::NOT_FOUND)
+                                            .body(ChannelBody { rx })
+                                            .unwrap()),
+                                    }
+                                }
+                            });
+                            let _ = http1::Builder::new().serve_connection(io, svc).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            alive,
+            requests_seen,
+            active_metric,
+            track_live_active,
+            chunk2_delay_ms,
+            gate_first_chunk,
+            gate_second_chunk,
+            use_gates,
+            last_chat_body,
+            shutdown,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn stop(&self) {
+        self.alive.store(false, Ordering::Release);
+        self.shutdown.notify_waiters();
+    }
+}
+
+fn test_client() -> Client<HttpConnector, Full<Bytes>> {
+    Client::builder(TokioExecutor::new()).build_http()
+}
+
+async fn start_router(
+    backends: Vec<(&str, String)>,
+    router_cfg: RouterConfig,
+    proxy_cfg: ProxyConfig,
+) -> (SocketAddr, Arc<ProxyState>, Arc<Notify>) {
+    let specs = backends
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, url))| parse_backend_spec(&format!("{name}={url}"), i).unwrap())
+        .collect();
+    let router = Router::new(specs, router_cfg).unwrap();
+    let state = ProxyState::new(router, proxy_cfg);
+    state.poll_all_once(true).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = Arc::new(Notify::new());
+    let shut_c = Arc::clone(&shutdown);
+    let state_c = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _ = serve(listener, state_c, shut_c.notified()).await;
+    });
+    (addr, state, shutdown)
+}
+
+#[tokio::test]
+async fn integration_sse_ttft_soft_pd_models_status_metrics_and_passthrough() {
+    let b0 = MockBackend::start("pair-a", 32, 0).await;
+    let b1 = MockBackend::start("pair-b", 32, 0).await;
+
+    let (addr, state, shutdown) = start_router(
+        vec![("pair-a", b0.url()), ("pair-b", b1.url())],
+        RouterConfig {
+            policy: RoutingPolicy::SoftPd,
+            shared_selene: true,
+            prefill_busy_threshold: 4096,
+            ..Default::default()
+        },
+        ProxyConfig {
+            metrics_interval: Duration::from_millis(200),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let client = test_client();
+
+    // 1. `/health` returns 200 OK
+    let health = client
+        .get(format!("http://{addr}/health").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    // 2. `/v1/models` aggregates and sums `flare.max_concurrency: 32 + 32 = 64`
+    let models_resp = client
+        .get(format!("http://{addr}/v1/models").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(models_resp.status(), StatusCode::OK);
+    let models_json: serde_json::Value =
+        serde_json::from_slice(&models_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(models_json["data"].as_array().unwrap().len(), 1);
+    assert_eq!(models_json["data"][0]["id"], "NemoChonk-Test");
+    assert_eq!(models_json["data"][0]["flare"]["max_concurrency"], 64);
+
+    // 3. Warm a multi-turn session onto pair-a first so prefix-stickiness is active.
+    let warm_sys = "You are a concise assistant for live Soft-PD tests. ".repeat(12);
+    let turn1_body = serde_json::to_vec(&serde_json::json!({
+        "model": "NemoChonk-Test",
+        "stream": true,
+        "messages": [
+            {"role": "system", "content": warm_sys},
+            {"role": "user", "content": "Init session"}
+        ]
+    }))
+    .unwrap();
+    let t1_resp = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(turn1_body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(t1_resp.status(), StatusCode::OK);
+    assert_eq!(
+        t1_resp.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+        "pair-a"
+    );
+    let _ = t1_resp.into_body().collect().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 4. Zero-copy SSE streaming + RAII inflight_prefill_tokens release on FIRST byte (TTFT)
+    //    + live Soft-PD steering off sticky pair-a and return after TTFT!
+    // Force pair-b briefly sleeping so the huge 64K prefill lands deterministically on pair-a,
+    // then mark pair-b healthy again while pair-a is mid-prefill.
+    state.router.backends()[1]
+        .telemetry
+        .set_health(iris::metrics::HealthState::Sleeping);
+    b0.use_gates.store(true, Ordering::Release);
+
+    let huge_body = serde_json::to_vec(&serde_json::json!({
+        "model": "NemoChonk-Test",
+        "stream": true,
+        "prompt": "H".repeat(262_144)
+    }))
+    .unwrap();
+    let req_huge = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{addr}/v1/completions"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(huge_body)))
+        .unwrap();
+
+    let mut huge_resp = client.request(req_huge).await.unwrap();
+    assert_eq!(huge_resp.status(), StatusCode::OK);
+    assert_eq!(
+        huge_resp.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+        "pair-a"
+    );
+    state.router.backends()[1]
+        .telemetry
+        .set_health(iris::metrics::HealthState::Healthy);
+
+    // Before first SSE byte arrives: backend 0 has inflight=1 AND inflight_prefill_tokens >= 65536!
+    assert_eq!(state.router.backends()[0].inflight_requests(), 1);
+    assert!(state.router.backends()[0].inflight_prefill_tokens() >= 65_000);
+
+    // While pair-a is mid-64K-prefill, send a short follow-up on the pair-a warm session ->
+    // MUST steer off prefilling pair-a onto idle pair-b with reason=soft-pd!
+    let turn2_body = serde_json::to_vec(&serde_json::json!({
+        "model": "NemoChonk-Test",
+        "stream": true,
+        "messages": [
+            {"role": "system", "content": warm_sys},
+            {"role": "user", "content": "Init session"},
+            {"role": "assistant", "content": "Ready."},
+            {"role": "user", "content": "Quick ping"}
+        ]
+    }))
+    .unwrap();
+    let req_short = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{addr}/v1/chat/completions"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(turn2_body.clone())))
+        .unwrap();
+    let short_resp = client.request(req_short).await.unwrap();
+    assert_eq!(short_resp.status(), StatusCode::OK);
+    assert_eq!(
+        short_resp.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+        "pair-b"
+    );
+    assert_eq!(
+        short_resp.headers().get(HEADER_ROUTER_REASON).unwrap(),
+        "soft-pd"
+    );
+    let _ = short_resp.into_body().collect().await.unwrap();
+
+    // Release ONLY the first SSE chunk on pair-a (zero-copy streaming proof!):
+    // Chunk 1 arrives immediately BEFORE chunk 2 is unblocked, AND releases prefill tokens!
+    b0.gate_first_chunk.notify_one();
+    let first_frame = tokio::time::timeout(Duration::from_secs(2), huge_resp.body_mut().frame())
+        .await
+        .expect("chunk 1 must stream immediately without buffering EOF")
+        .unwrap()
+        .unwrap();
+    let first_bytes = first_frame.into_data().unwrap();
+    assert!(std::str::from_utf8(&first_bytes).unwrap().contains("tok1"));
+
+    // Prefill tokens are NOW 0 (released on TTFT!), while inflight_requests is still 1 (still decoding)!
+    assert_eq!(state.router.backends()[0].inflight_prefill_tokens(), 0);
+    assert_eq!(state.router.backends()[0].inflight_requests(), 1);
+
+    // Release chunk 2 -> stream finishes -> inflight_requests drops to 0!
+    b0.gate_second_chunk.notify_one();
+    let _ = huge_resp.into_body().collect().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(state.router.backends()[0].inflight_requests(), 0);
+
+    // Now that pair-a is no longer prefilling, the warm session sticks with prefix-hit!
+    b0.use_gates.store(false, Ordering::Release);
+    let return_resp = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(turn2_body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(return_resp.status(), StatusCode::OK);
+    assert_eq!(
+        return_resp.headers().get(HEADER_ROUTER_REASON).unwrap(),
+        "prefix-hit"
+    );
+    let _ = return_resp.into_body().collect().await.unwrap();
+
+    // 4. `/v1/*` pass-through (`/v1/tokenize`)
+    let tok_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{addr}/v1/tokenize"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(b"{\"prompt\":\"hello\"}")))
+        .unwrap();
+    let tok_resp = client.request(tok_req).await.unwrap();
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    let tok_text = String::from_utf8(
+        tok_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(tok_text.contains("\"tokens\":[1,2,3]"));
+
+    // 5. `/status`, `/proxy/status`, `/metrics` (Prometheus + JSON) observability
+    let status_resp = client
+        .get(format!("http://{addr}/status").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let mut status_json: serde_json::Value =
+        serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(status_json["status"], "ok");
+    assert_eq!(status_json["total_soft_pd_steers"], 1);
+    assert_eq!(
+        status_json["backends"][0]["telemetry"]["total_kv_tokens"],
+        1_000_000
+    );
+
+    let proxy_status_resp = client
+        .get(format!("http://{addr}/proxy/status").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(proxy_status_resp.status(), StatusCode::OK);
+    let mut proxy_status_json: serde_json::Value = serde_json::from_slice(
+        &proxy_status_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    status_json.as_object_mut().unwrap().remove("uptime_s");
+    proxy_status_json
+        .as_object_mut()
+        .unwrap()
+        .remove("uptime_s");
+    assert_eq!(proxy_status_json, status_json);
+
+    let metrics_resp = client
+        .get(format!("http://{addr}/metrics").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains("flare_total_kv_tokens 2000000\n"));
+    assert!(metrics_text.contains("flare_http_request_capacity 320\n"));
+    assert!(metrics_text.contains("flare_generated_tokens_total 24000\n"));
+    assert!(metrics_text.contains("flare_accepted_draft_tokens_total 9000\n"));
+    assert!(metrics_text.contains("flare_kv_cache_usage_ratio 0.12\n"));
+    assert!(metrics_text.contains("flare_proxy_healthy_backends 2\n"));
+    assert!(metrics_text.contains("iris_uptime_seconds "));
+    assert!(metrics_text.contains("iris_requests_total"));
+    assert!(metrics_text.contains("iris_soft_pd_steers_total{backend=\"pair-b\"} 1"));
+    assert!(metrics_text.contains("iris_backend_healthy{backend=\"pair-a\"} 1"));
+    assert!(metrics_text.contains("iris_ttft_seconds_count"));
+
+    // Assert zero duplicate `# TYPE` headers across the full concatenated Prometheus payload.
+    let mut seen_types = HashSet::new();
+    for line in metrics_text.lines() {
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let family = rest.split_whitespace().next().unwrap();
+            assert!(
+                seen_types.insert(family.to_owned()),
+                "duplicate # TYPE header for {family}"
+            );
+        }
+    }
+
+    // 6. `GET /metrics?format=json` and `GET /metrics` with `Accept: application/json`
+    for req_builder in [
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("http://{addr}/metrics?format=json")),
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("http://{addr}/metrics"))
+            .header(ACCEPT, "application/json"),
+    ] {
+        let jresp = client
+            .request(req_builder.body(Full::new(Bytes::new())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(jresp.status(), StatusCode::OK);
+        let jval: serde_json::Value =
+            serde_json::from_slice(&jresp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(jval["total_pages"], 20000);
+        assert_eq!(jval["generated_tokens"], 24000);
+        assert_eq!(jval["accepted_drafts"], 9000);
+        assert_eq!(jval["page_tokens"], 128);
+        assert_eq!(jval["proxy_healthy_backends"], 2);
+        assert_eq!(jval["sleep"]["is_sleeping"], false);
+    }
+
+    shutdown.notify_waiters();
+    b0.stop();
+    b1.stop();
+}
+
+#[tokio::test]
+async fn integration_model_aliases_advertise_rewrite_and_stick_prefix() {
+    let b0 = MockBackend::start("pair-a", 32, 0).await;
+    let b1 = MockBackend::start("pair-b", 32, 0).await;
+
+    let (addr, _state, shutdown) = start_router(
+        vec![("pair-a", b0.url()), ("pair-b", b1.url())],
+        RouterConfig {
+            policy: RoutingPolicy::SoftPd,
+            aliases: vec![
+                parse_model_alias("chonk=NemoChonk-Test?steering_scale=1.0,enable_thinking=true")
+                    .unwrap(),
+                parse_model_alias("ghost=Missing-Model").unwrap(),
+            ],
+            ..Default::default()
+        },
+        ProxyConfig {
+            metrics_interval: Duration::from_millis(0),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let client = test_client();
+
+    // 1. `/v1/models` advertises `chonk` (whose target exists) and omits `ghost` (target missing).
+    let models_resp = client
+        .get(format!("http://{addr}/v1/models").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(models_resp.status(), StatusCode::OK);
+    let models_json: serde_json::Value =
+        serde_json::from_slice(&models_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let data = models_json["data"].as_array().unwrap();
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[0]["id"], "NemoChonk-Test");
+    assert_eq!(data[1]["id"], "chonk");
+    assert_eq!(data[1]["alias_of"], "NemoChonk-Test");
+    assert_eq!(data[1]["default_core_parameters"]["steering_scale"], 1.0);
+    assert_eq!(data[1]["default_core_parameters"]["enable_thinking"], true);
+    assert_eq!(data[1]["flare"]["max_concurrency"], 64);
+
+    // 2. `/status` exposes configured aliases.
+    let status_resp = client
+        .get(format!("http://{addr}/status").parse().unwrap())
+        .await
+        .unwrap();
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(status_json["aliases"].as_array().unwrap().len(), 2);
+    assert_eq!(status_json["aliases"][0]["alias"], "chonk");
+    assert_eq!(status_json["aliases"][0]["target_model"], "NemoChonk-Test");
+
+    // 3. First POST `/v1/chat/completions` using alias `chonk` rewrites model + injects core_parameters.
+    let sys = "Shared system prompt for alias prefix stickiness testing. ".repeat(12);
+    let turn1 = serde_json::to_vec(&serde_json::json!({
+        "model": "chonk",
+        "stream": true,
+        "messages": [
+            {"role": "system", "content": sys},
+            {"role": "user", "content": "Hello via alias"}
+        ]
+    }))
+    .unwrap();
+    let r1 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(turn1)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let home = r1
+        .headers()
+        .get(HEADER_ROUTER_BACKEND)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(home, "pair-a");
+    let _ = r1.into_body().collect().await.unwrap();
+
+    // Verify mock backend received rewritten model + injected core_parameters!
+    let seen1 = b0.last_chat_body.lock().unwrap().clone().unwrap();
+    assert_eq!(seen1["model"], "NemoChonk-Test");
+    assert_eq!(seen1["core_parameters"]["steering_scale"], 1.0);
+    assert_eq!(seen1["core_parameters"]["enable_thinking"], true);
+
+    // 4. Follow-up request via the same alias gets `x-iris-reason: prefix-hit` on `pair-a`!
+    let turn2 = serde_json::to_vec(&serde_json::json!({
+        "model": "chonk",
+        "stream": true,
+        "messages": [
+            {"role": "system", "content": sys},
+            {"role": "user", "content": "Hello via alias"},
+            {"role": "assistant", "content": "Hi!"},
+            {"role": "user", "content": "Follow-up via alias"}
+        ]
+    }))
+    .unwrap();
+    let r2 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(turn2)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r2.headers().get(HEADER_ROUTER_BACKEND).unwrap(), "pair-a");
+    assert_eq!(
+        r2.headers().get(HEADER_ROUTER_REASON).unwrap(),
+        "prefix-hit"
+    );
+    let _ = r2.into_body().collect().await.unwrap();
+
+    // 5. Caller-supplied override in core_parameters wins over alias default.
+    let turn3 = serde_json::to_vec(&serde_json::json!({
+        "model": "chonk",
+        "core_parameters": {"steering_scale": 0.5},
+        "messages": [{"role": "user", "content": "Override test"}]
+    }))
+    .unwrap();
+    let r3 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(turn3)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let target_backend = r3
+        .headers()
+        .get(HEADER_ROUTER_BACKEND)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _ = r3.into_body().collect().await.unwrap();
+    let seen3 = if target_backend == "pair-a" {
+        b0.last_chat_body.lock().unwrap().clone().unwrap()
+    } else {
+        b1.last_chat_body.lock().unwrap().clone().unwrap()
+    };
+    assert_eq!(seen3["model"], "NemoChonk-Test");
+    assert_eq!(seen3["core_parameters"]["steering_scale"], 0.5);
+    assert_eq!(seen3["core_parameters"]["enable_thinking"], true);
+
+    shutdown.notify_waiters();
+    b0.stop();
+    b1.stop();
+}
+
+#[tokio::test]
+async fn integration_client_disconnect_releases_slots_and_failover_on_backend_death() {
+    let b0 = MockBackend::start("pair-a", 16, 0).await;
+    let b1 = MockBackend::start("pair-b", 16, 0).await;
+    b0.use_gates.store(true, Ordering::Release);
+
+    let (addr, state, shutdown) = start_router(
+        vec![("pair-a", b0.url()), ("pair-b", b1.url())],
+        RouterConfig {
+            unhealthy_threshold: 1,
+            ..Default::default()
+        },
+        ProxyConfig {
+            metrics_interval: Duration::from_millis(0),
+            max_body_bytes: 1024,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let client = test_client();
+
+    // 1. Oversize body returns 413 Payload Too Large.
+    let too_big = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{addr}/v1/completions"))
+        .body(Full::new(Bytes::from(vec![b'x'; 2048])))
+        .unwrap();
+    let big_resp = client.request(too_big).await.unwrap();
+    assert_eq!(big_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 2. Client disconnect mid-stream releases inflight_requests & inflight_prefill_tokens!
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "NemoChonk-Test",
+        "prompt": "P".repeat(512)
+    }))
+    .unwrap();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{addr}/v1/completions"))
+        .body(Full::new(Bytes::from(body.clone())))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(state.router.backends()[0].inflight_requests(), 1);
+    // Drop client response immediately without reading chunks!
+    drop(resp);
+    // Unblock mock write so server detects broken pipe & drops TrackedBody.
+    b0.gate_first_chunk.notify_one();
+    b0.gate_second_chunk.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(state.router.backends()[0].inflight_requests(), 0);
+    assert_eq!(state.router.backends()[0].inflight_prefill_tokens(), 0);
+
+    // 3. Kill backend 0 completely -> router fails over seamlessly to backend 1!
+    b0.stop();
+    drop(b0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{addr}/v1/completions"))
+        .body(Full::new(Bytes::from(body)))
+        .unwrap();
+    let resp2 = client.request(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(
+        resp2.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+        "pair-b"
+    );
+    let _ = resp2.into_body().collect().await.unwrap();
+    assert!(b1.requests_seen.load(Ordering::Acquire) >= 1);
+
+    // 4. Kill backend 1 too -> `/health` returns 503 after poll, `/metrics` still returns 200
+    //    with `flare_proxy_healthy_backends 0` + router metrics, and `/metrics?format=json` returns 503!
+    b1.stop();
+    state.poll_all_once(false).await;
+    let health = client
+        .get(format!("http://{addr}/health").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let degraded_prom = client
+        .get(format!("http://{addr}/metrics").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(degraded_prom.status(), StatusCode::OK);
+    let degraded_text = String::from_utf8(
+        degraded_prom
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(degraded_text.contains("flare_proxy_healthy_backends 0\n"));
+    assert!(degraded_text.contains("iris_uptime_seconds "));
+
+    let degraded_json = client
+        .get(
+            format!("http://{addr}/metrics?format=json")
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(degraded_json.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    shutdown.notify_waiters();
+}
+
+#[tokio::test]
+async fn integration_rapid_back_to_back_c1_stale_scrape_stays_sticky() {
+    // Phase 1: Deterministic worst-case stale scrape (backend reports active_requests=1
+    // during Turn 1, Turn 1 finishes, then 5 rapid back-to-back C=1 turns arrive immediately
+    // before any fresh scrape can observe 0).
+    let b0 = MockBackend::start("pair-a", 32, 0).await;
+    let b1 = MockBackend::start("pair-b", 32, 0).await;
+    b0.use_gates.store(true, Ordering::Release);
+
+    let (addr, state, shutdown) = start_router(
+        vec![("pair-a", b0.url()), ("pair-b", b1.url())],
+        RouterConfig {
+            policy: RoutingPolicy::SoftPd,
+            shared_selene: false,
+            max_prefix_imbalance: Some(1),
+            ..Default::default()
+        },
+        ProxyConfig {
+            metrics_interval: Duration::from_millis(0),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let client = test_client();
+    let shared_sys =
+        "Large shared prefix block for stale-scrape stickiness regression. ".repeat(1200);
+    let make_body = |turn: usize| {
+        serde_json::to_vec(&serde_json::json!({
+            "model": "NemoChonk-Test",
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": format!("Turn {turn} prompt")}
+            ]
+        }))
+        .unwrap()
+    };
+
+    // Turn 1: lands on pair-a; release first chunk so prefix is committed, then scrape while
+    // pair-a reports active_requests = 1.
+    let mut t1_resp = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(make_body(1))))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(t1_resp.status(), StatusCode::OK);
+    assert_eq!(
+        t1_resp.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+        "pair-a"
+    );
+
+    b0.gate_first_chunk.notify_one();
+    let _first = tokio::time::timeout(Duration::from_secs(2), t1_resp.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    b0.active_metric.store(1, Ordering::Release);
+    state.poll_all_once(false).await;
+    assert_eq!(
+        state.router.backends()[0]
+            .telemetry
+            .snapshot()
+            .flare
+            .active_requests,
+        1
+    );
+
+    // Finish Turn 1 -> lease drops, completions_total increments, flare.active_requests stays stale at 1.
+    b0.gate_second_chunk.notify_one();
+    let _ = t1_resp.into_body().collect().await.unwrap();
+    b0.use_gates.store(false, Ordering::Release);
+
+    // Immediately fire 5 rapid back-to-back C=1 turns with zero sleep -> ALL must stick to pair-a!
+    for turn in 2..=6 {
+        let resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{addr}/v1/chat/completions"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(make_body(turn))))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+            "pair-a",
+            "turn {turn} spilled off warm pair-a onto cold pair-b"
+        );
+        assert_eq!(
+            resp.headers().get(HEADER_ROUTER_REASON).unwrap(),
+            "prefix-hit",
+            "turn {turn} should be a prefix-hit"
+        );
+        let _ = resp.into_body().collect().await.unwrap();
+    }
+    assert_eq!(b0.requests_seen.load(Ordering::Acquire), 6);
+    assert_eq!(b1.requests_seen.load(Ordering::Acquire), 0);
+
+    shutdown.notify_waiters();
+    b0.stop();
+    b1.stop();
+
+    // Phase 2: Live background scraper ticking every 25 ms while requests take 45 ms and the
+    // mock backend tracks live active_requests = 1 mid-request -> scraper repeatedly catches
+    // active_requests = 1 during decode, yet zero-delay sequential turns stay 100% sticky!
+    let lb0 = MockBackend::start("pair-a", 32, 0).await;
+    let lb1 = MockBackend::start("pair-b", 32, 0).await;
+    lb0.track_live_active.store(true, Ordering::Release);
+    lb1.track_live_active.store(true, Ordering::Release);
+    lb0.chunk2_delay_ms.store(45, Ordering::Release);
+    lb1.chunk2_delay_ms.store(45, Ordering::Release);
+
+    let (laddr, lstate, lshutdown) = start_router(
+        vec![("pair-a", lb0.url()), ("pair-b", lb1.url())],
+        RouterConfig {
+            policy: RoutingPolicy::SoftPd,
+            shared_selene: false,
+            max_prefix_imbalance: Some(1),
+            ..Default::default()
+        },
+        ProxyConfig {
+            metrics_interval: Duration::from_millis(25),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let mut home_backend = String::new();
+    let mut saw_scraped_active = false;
+    for turn in 1..=6 {
+        let resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{laddr}/v1/chat/completions"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(make_body(turn))))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let chosen = resp
+            .headers()
+            .get(HEADER_ROUTER_BACKEND)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let reason = resp
+            .headers()
+            .get(HEADER_ROUTER_REASON)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _ = resp.into_body().collect().await.unwrap();
+        if lstate.router.backends()[0]
+            .telemetry
+            .snapshot()
+            .flare
+            .active_requests
+            >= 1
+        {
+            saw_scraped_active = true;
+        }
+        if turn == 1 {
+            home_backend = chosen;
+        } else {
+            assert_eq!(
+                chosen, home_backend,
+                "live-scrape turn {turn} spilled off {home_backend} onto {chosen}"
+            );
+            assert_eq!(reason, "prefix-hit");
+        }
+    }
+    assert!(
+        saw_scraped_active,
+        "expected live 25 ms scraper to observe active_requests >= 1 during 45 ms turns"
+    );
+    assert_eq!(lb0.requests_seen.load(Ordering::Acquire), 6);
+    assert_eq!(lb1.requests_seen.load(Ordering::Acquire), 0);
+
+    lshutdown.notify_waiters();
+    lb0.stop();
+    lb1.stop();
+}
