@@ -10,15 +10,23 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, 
 
 use crate::metrics::HealthState;
 use crate::tui::model::{
-    BackendStatus, HISTORY_LEN, NoticeKind, StatusSnapshot, TopApp, format_latency_ms,
+    BackendStatus, HISTORY_LEN, NoticeKind, StatusSnapshot, TopApp, TopTheme, format_latency_ms,
     format_tok_rate, format_tokens, format_uptime, format_weight, ordered_backends,
     render_sparkline,
 };
 
-/// Iris Prism RGB palette (automatically degrades to `Color::Reset` when `--no-color`).
+#[derive(Debug, Clone, Copy)]
+enum PillStyle {
+    Plain,
+    Tinted { bg: Color },
+    Solid { fg: Color },
+}
+
+/// Themeable RGB palette (automatically degrades to `Color::Reset` when `--no-color`).
 #[derive(Debug, Clone, Copy)]
 struct Palette {
     color: bool,
+    theme: TopTheme,
     cyan: Color,
     blue: Color,
     violet: Color,
@@ -30,14 +38,16 @@ struct Palette {
     text: Color,
     dim: Color,
     border: Color,
-    pill_fg: Color,
+    pill_style: PillStyle,
+    select_bg: Color,
 }
 
 impl Palette {
-    fn new(no_color: bool) -> Self {
+    fn new(no_color: bool, theme: TopTheme) -> Self {
         if no_color {
-            Self {
+            return Self {
                 color: false,
+                theme,
                 cyan: Color::Reset,
                 blue: Color::Reset,
                 violet: Color::Reset,
@@ -49,11 +59,90 @@ impl Palette {
                 text: Color::Reset,
                 dim: Color::Reset,
                 border: Color::Reset,
-                pill_fg: Color::Reset,
-            }
-        } else {
-            Self {
+                pill_style: PillStyle::Plain,
+                select_bg: Color::Reset,
+            };
+        }
+        match theme {
+            TopTheme::Slate => Self {
                 color: true,
+                theme,
+                cyan: Color::Rgb(125, 179, 214),    // calm steel sky
+                blue: Color::Rgb(122, 162, 212),    // muted steel blue
+                violet: Color::Rgb(158, 152, 204),  // soft slate lavender
+                magenta: Color::Rgb(176, 148, 198), // muted plum
+                amber: Color::Rgb(217, 177, 102),   // muted warm ochre
+                orange: Color::Rgb(214, 144, 96),   // muted terracotta
+                emerald: Color::Rgb(110, 189, 148), // calm sage green
+                rose: Color::Rgb(214, 118, 128),    // muted coral red
+                text: Color::Rgb(226, 232, 240),    // crisp slate-200
+                dim: Color::Rgb(130, 144, 164),     // calm slate-400
+                border: Color::Rgb(68, 80, 98),     // understated slate border
+                pill_style: PillStyle::Tinted {
+                    bg: Color::Rgb(35, 45, 62),
+                },
+                select_bg: Color::Rgb(30, 41, 59),
+            },
+            TopTheme::Nord => Self {
+                color: true,
+                theme,
+                cyan: Color::Rgb(136, 192, 208),    // nord8 frost
+                blue: Color::Rgb(129, 161, 193),    // nord9 frost
+                violet: Color::Rgb(180, 142, 173),  // nord15 aurora
+                magenta: Color::Rgb(180, 142, 173), // nord15 aurora
+                amber: Color::Rgb(235, 203, 139),   // nord13 yellow
+                orange: Color::Rgb(208, 135, 112),  // nord12 orange
+                emerald: Color::Rgb(163, 190, 140), // nord14 green
+                rose: Color::Rgb(218, 120, 128),    // lifted nord11 red (>= 4.5:1 on select_bg)
+                text: Color::Rgb(236, 239, 244),    // nord6 snow
+                dim: Color::Rgb(148, 160, 180),     // muted polar (>= 4.5:1 on select_bg)
+                border: Color::Rgb(76, 86, 106),    // nord3 polar night
+                pill_style: PillStyle::Tinted {
+                    bg: Color::Rgb(36, 42, 54),
+                },
+                select_bg: Color::Rgb(40, 46, 58),
+            },
+            TopTheme::Amber => Self {
+                color: true,
+                theme,
+                cyan: Color::Rgb(240, 185, 86),   // warm phosphor gold
+                blue: Color::Rgb(214, 162, 86),   // muted brass
+                violet: Color::Rgb(204, 150, 94), // warm bronze
+                magenta: Color::Rgb(224, 146, 88), // copper
+                amber: Color::Rgb(251, 191, 36),  // bright amber
+                orange: Color::Rgb(234, 134, 68), // deep orange
+                emerald: Color::Rgb(164, 196, 126), // olive sage
+                rose: Color::Rgb(218, 104, 92),   // warm rust red
+                text: Color::Rgb(245, 235, 214),  // warm cream
+                dim: Color::Rgb(154, 136, 110),   // warm taupe
+                border: Color::Rgb(92, 76, 56),   // dark bronze
+                pill_style: PillStyle::Tinted {
+                    bg: Color::Rgb(52, 40, 24),
+                },
+                select_bg: Color::Rgb(48, 37, 22),
+            },
+            TopTheme::Mono => Self {
+                color: true,
+                theme,
+                cyan: Color::Rgb(222, 222, 222),
+                blue: Color::Rgb(194, 194, 194),
+                violet: Color::Rgb(194, 194, 194),
+                magenta: Color::Rgb(208, 208, 208),
+                amber: Color::Rgb(212, 212, 212),
+                orange: Color::Rgb(226, 226, 226),
+                emerald: Color::Rgb(234, 234, 234),
+                rose: Color::Rgb(245, 245, 245),
+                text: Color::Rgb(234, 234, 234),
+                dim: Color::Rgb(138, 138, 138),
+                border: Color::Rgb(82, 82, 82),
+                pill_style: PillStyle::Tinted {
+                    bg: Color::Rgb(44, 44, 44),
+                },
+                select_bg: Color::Rgb(40, 40, 40),
+            },
+            TopTheme::Prism => Self {
+                color: true,
+                theme,
                 cyan: Color::Rgb(56, 189, 248),     // #38bdf8
                 blue: Color::Rgb(96, 165, 250),     // #60a5fa
                 violet: Color::Rgb(192, 132, 252),  // #c084fc
@@ -65,14 +154,48 @@ impl Palette {
                 text: Color::Rgb(241, 245, 249),    // #f1f5f9
                 dim: Color::Rgb(148, 163, 184),     // #94a3b8
                 border: Color::Rgb(71, 85, 105),    // #475569
-                pill_fg: Color::Rgb(15, 23, 42),    // #0f172a
-            }
+                pill_style: PillStyle::Solid {
+                    fg: Color::Rgb(15, 23, 42),
+                },
+                select_bg: Color::Rgb(26, 36, 56),
+            },
+        }
+    }
+
+    fn is_prism(&self) -> bool {
+        self.theme == TopTheme::Prism
+    }
+
+    fn card_border(&self, prism_accent: Color) -> Color {
+        if self.is_prism() {
+            prism_accent
+        } else {
+            self.border
+        }
+    }
+
+    fn card_title(&self, prism_accent: Color) -> Color {
+        if self.is_prism() {
+            prism_accent
+        } else {
+            self.text
+        }
+    }
+
+    fn key_color(&self, prism_accent: Color) -> Color {
+        if self.is_prism() {
+            prism_accent
+        } else {
+            self.cyan
         }
     }
 
     fn backend_accent(&self, idx: usize) -> Color {
         if !self.color {
             return Color::Reset;
+        }
+        if !self.is_prism() {
+            return self.text;
         }
         const ACCENTS: [Color; 6] = [
             Color::Rgb(56, 189, 248),  // cyan
@@ -85,9 +208,23 @@ impl Palette {
         ACCENTS[idx % ACCENTS.len()]
     }
 
+    fn bar_accent(&self, idx: usize) -> Color {
+        if !self.color {
+            return Color::Reset;
+        }
+        if self.is_prism() {
+            self.backend_accent(idx)
+        } else {
+            self.cyan
+        }
+    }
+
     fn prism_stop(&self, t: f64) -> Color {
         if !self.color {
             return Color::Reset;
+        }
+        if !self.is_prism() {
+            return self.border;
         }
         const STOPS: [(u8, u8, u8); 5] = [
             (56, 189, 248),  // cyan #38bdf8
@@ -106,17 +243,23 @@ impl Palette {
         Color::Rgb(lerp(r0, r1), lerp(g0, g1), lerp(b0, b1))
     }
 
-    fn pill(&self, text: String, bg: Color) -> Span<'static> {
-        if self.color {
-            Span::styled(
+    fn pill(&self, text: String, accent: Color) -> Span<'static> {
+        match self.pill_style {
+            PillStyle::Plain => Span::raw(format!("[{text}]")),
+            PillStyle::Solid { fg } => Span::styled(
                 format!(" {text} "),
                 Style::default()
-                    .fg(self.pill_fg)
+                    .fg(fg)
+                    .bg(accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            PillStyle::Tinted { bg } => Span::styled(
+                format!(" {text} "),
+                Style::default()
+                    .fg(accent)
                     .bg(bg)
                     .add_modifier(Modifier::BOLD),
-            )
-        } else {
-            Span::raw(format!("[{text}]"))
+            ),
         }
     }
 
@@ -145,7 +288,7 @@ impl Palette {
     }
 }
 
-/// Render the full Iris Prism dashboard into a ratatui `Frame`.
+/// Render the `iris top` dashboard into a ratatui `Frame`.
 pub fn draw(frame: &mut ratatui::Frame<'_>, app: &TopApp) {
     let area = frame.area();
     if area.width < 20 || area.height < 8 {
@@ -156,7 +299,7 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, app: &TopApp) {
         return;
     }
 
-    let pal = Palette::new(app.no_color);
+    let pal = Palette::new(app.no_color, app.theme);
 
     let header_height: u16 = if app.targets.len() > 1 { 4 } else { 3 };
     let root = Layout::default()
@@ -218,12 +361,17 @@ fn render_header(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: 
         .constraints(constraints)
         .split(area);
 
-    // Line 1: Prismatic `✦ IRIS` logo, URL, policy/selene pills, uptime, live status badge.
+    // Line 1: Logo, URL, policy/selene pills, uptime, live status badge.
     let mut left_spans: Vec<Span<'static>> = Vec::new();
-    let logo_chars = ['✦', ' ', 'I', 'R', 'I', 'S'];
-    for (i, ch) in logo_chars.iter().enumerate() {
-        let t = i as f64 / (logo_chars.len() - 1) as f64;
-        left_spans.push(Span::styled(ch.to_string(), pal.bold(pal.prism_stop(t))));
+    if pal.is_prism() {
+        let logo_chars = ['✦', ' ', 'I', 'R', 'I', 'S'];
+        for (i, ch) in logo_chars.iter().enumerate() {
+            let t = i as f64 / (logo_chars.len() - 1) as f64;
+            left_spans.push(Span::styled(ch.to_string(), pal.bold(pal.prism_stop(t))));
+        }
+    } else {
+        left_spans.push(Span::styled("✦ ", pal.bold(pal.cyan)));
+        left_spans.push(Span::styled("IRIS", pal.bold(pal.text)));
     }
     left_spans.push(Span::styled(
         format!(" v{} ", env!("CARGO_PKG_VERSION")),
@@ -300,7 +448,7 @@ fn render_header(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: 
         for (i, t) in app.targets.iter().enumerate() {
             let (dot, dot_color, summary) = if !t.connected {
                 let tag = if t.last_error.is_some() { "err" } else { "…" };
-                ("●", pal.rose, tag.to_owned())
+                ("✕", pal.rose, tag.to_owned())
             } else if let Some(ref s) = t.snapshot {
                 let drn = s.effective_draining_backends();
                 let color = if s.healthy_backends == 0 {
@@ -310,7 +458,13 @@ fn render_header(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: 
                 } else {
                     pal.emerald
                 };
-                let glyph = if drn > 0 { "◌" } else { "●" };
+                let glyph = if s.healthy_backends == 0 {
+                    "✕"
+                } else if drn > 0 {
+                    "◌"
+                } else {
+                    "●"
+                };
                 (
                     glyph,
                     color,
@@ -341,43 +495,57 @@ fn render_header(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: 
         (rows[1], rows[2])
     };
 
-    // Compact hotkey legend + view/sort pills (tightened at < 94 cols so Tab switch stays visible).
+    // Compact hotkey legend + view/sort/theme pills (tightened on narrow terminals to avoid clipping).
     let view_label = if app.compact_mode { "compact" } else { "wide" };
-    let narrow_keys = multi && area.width < 94;
+    let theme_label = app.theme.label();
+    let narrow_keys = (multi && area.width < 100) || (!multi && area.width < 84);
     let mut keys_spans = if narrow_keys {
-        vec![
-            Span::styled(" [q]", pal.bold(pal.cyan)),
-            Span::styled("quit ", pal.dim_style()),
-            Span::styled("[p]", pal.bold(pal.amber)),
-            Span::styled("pause ", pal.dim_style()),
-            Span::styled("[r]", pal.bold(pal.violet)),
-            Span::styled("rst ", pal.dim_style()),
-            Span::styled("[+/-]", pal.bold(pal.emerald)),
-            Span::styled("rate ", pal.dim_style()),
-            Span::styled("[f]", pal.bold(pal.magenta)),
-            Span::styled(format!("{view_label} "), pal.dim_style()),
-            Span::styled("[s]", pal.bold(pal.blue)),
-            Span::styled(format!("{} ", app.sort_mode.label()), pal.dim_style()),
-            Span::styled("[Tab/1-9]", pal.bold(pal.cyan)),
-            Span::styled("switch", pal.dim_style()),
-        ]
-    } else {
         let mut spans = vec![
-            Span::styled(" [q]", pal.bold(pal.cyan)),
-            Span::styled(" quit ", pal.dim_style()),
-            Span::styled("[p/spc]", pal.bold(pal.amber)),
-            Span::styled(" pause ", pal.dim_style()),
-            Span::styled("[r]", pal.bold(pal.violet)),
-            Span::styled(" reset ", pal.dim_style()),
-            Span::styled("[+/-]", pal.bold(pal.emerald)),
-            Span::styled(" rate ", pal.dim_style()),
-            Span::styled("[f]", pal.bold(pal.magenta)),
-            Span::styled(format!(" {view_label} "), pal.dim_style()),
-            Span::styled("[s]", pal.bold(pal.blue)),
-            Span::styled(format!(" sort:{}", app.sort_mode.label()), pal.dim_style()),
+            Span::styled(" [q]", pal.bold(pal.key_color(pal.cyan))),
+            Span::styled("quit ", pal.dim_style()),
+            Span::styled("[p]", pal.bold(pal.key_color(pal.amber))),
+            Span::styled("pause ", pal.dim_style()),
+            Span::styled("[r]", pal.bold(pal.key_color(pal.violet))),
+            Span::styled("rst ", pal.dim_style()),
+            Span::styled("[+/-]", pal.bold(pal.key_color(pal.emerald))),
+            Span::styled("rate ", pal.dim_style()),
+            Span::styled("[f]", pal.bold(pal.key_color(pal.magenta))),
+            Span::styled(format!("{view_label} "), pal.dim_style()),
+            Span::styled("[s]", pal.bold(pal.key_color(pal.blue))),
+            Span::styled(format!("{} ", app.sort_mode.label()), pal.dim_style()),
+            Span::styled("[t]", pal.bold(pal.key_color(pal.cyan))),
+            Span::styled(theme_label.to_owned(), pal.dim_style()),
         ];
         if multi {
-            spans.push(Span::styled(" [Tab/1-9]", pal.bold(pal.cyan)));
+            spans.push(Span::styled(
+                " [Tab/1-9]",
+                pal.bold(pal.key_color(pal.cyan)),
+            ));
+            spans.push(Span::styled("sw", pal.dim_style()));
+        }
+        spans
+    } else {
+        let mut spans = vec![
+            Span::styled(" [q]", pal.bold(pal.key_color(pal.cyan))),
+            Span::styled(" quit ", pal.dim_style()),
+            Span::styled("[p/spc]", pal.bold(pal.key_color(pal.amber))),
+            Span::styled(" pause ", pal.dim_style()),
+            Span::styled("[r]", pal.bold(pal.key_color(pal.violet))),
+            Span::styled(" reset ", pal.dim_style()),
+            Span::styled("[+/-]", pal.bold(pal.key_color(pal.emerald))),
+            Span::styled(" rate ", pal.dim_style()),
+            Span::styled("[f]", pal.bold(pal.key_color(pal.magenta))),
+            Span::styled(format!(" {view_label} "), pal.dim_style()),
+            Span::styled("[s]", pal.bold(pal.key_color(pal.blue))),
+            Span::styled(format!(" sort:{} ", app.sort_mode.label()), pal.dim_style()),
+            Span::styled("[t]", pal.bold(pal.key_color(pal.cyan))),
+            Span::styled(format!(" {theme_label}"), pal.dim_style()),
+        ];
+        if multi {
+            spans.push(Span::styled(
+                " [Tab/1-9]",
+                pal.bold(pal.key_color(pal.cyan)),
+            ));
             spans.push(Span::styled(" switch", pal.dim_style()));
         }
         spans
@@ -393,26 +561,36 @@ fn render_header(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: 
     }
     frame.render_widget(Paragraph::new(Line::from(keys_spans)), keys_row);
 
-    // Full-width prismatic rainbow accent rule.
+    // Header divider rule: rainbow bar in Prism theme, calm thin slate rule otherwise.
     let w = area.width as usize;
-    let mut rule_spans = Vec::with_capacity(w);
-    for i in 0..w {
-        let t = if w <= 1 {
-            0.0
-        } else {
-            i as f64 / (w - 1) as f64
-        };
-        rule_spans.push(Span::styled("━", pal.fg(pal.prism_stop(t))));
+    if pal.is_prism() {
+        let mut rule_spans = Vec::with_capacity(w);
+        for i in 0..w {
+            let t = if w <= 1 {
+                0.0
+            } else {
+                i as f64 / (w - 1) as f64
+            };
+            rule_spans.push(Span::styled("━", pal.fg(pal.prism_stop(t))));
+        }
+        frame.render_widget(Paragraph::new(Line::from(rule_spans)), rule_row);
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled("─".repeat(w), pal.fg(pal.border)))),
+            rule_row,
+        );
     }
-    frame.render_widget(Paragraph::new(Line::from(rule_spans)), rule_row);
 }
 
 fn render_connecting(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: &Palette) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(pal.fg(pal.cyan))
-        .title(Span::styled(" ✦ Connecting to Iris ", pal.bold(pal.cyan)));
+        .border_style(pal.fg(pal.card_border(pal.cyan)))
+        .title(Span::styled(
+            " ✦ Connecting to Iris ",
+            pal.bold(pal.card_title(pal.cyan)),
+        ));
     let mut lines = vec![
         Line::from(""),
         Line::from(vec![
@@ -733,8 +911,11 @@ fn card_block(title: &str, accent: Color, pal: &Palette) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(pal.fg(accent))
-        .title(Span::styled(format!(" {title} "), pal.bold(accent)))
+        .border_style(pal.fg(pal.card_border(accent)))
+        .title(Span::styled(
+            format!(" {title} "),
+            pal.bold(pal.card_title(accent)),
+        ))
 }
 
 fn gauge_line(ratio: f64, width: usize, fill_color: Color, pal: &Palette) -> Line<'static> {
@@ -846,7 +1027,7 @@ fn render_backends_table(
                 match b.health {
                     HealthState::Healthy => ("●", pal.emerald),
                     HealthState::Sleeping => ("◐", pal.amber),
-                    HealthState::Unhealthy => ("●", pal.rose),
+                    HealthState::Unhealthy => ("✕", pal.rose),
                 }
             };
             let id_limit = if wide { 12 } else { 10 };
@@ -987,7 +1168,7 @@ fn render_backends_table(
                 alarm_cell,
             ]);
             if is_selected && pal.color {
-                row.style(Style::default().bg(Color::Rgb(26, 36, 56)))
+                row.style(Style::default().bg(pal.select_bg))
             } else {
                 row
             }
@@ -1030,8 +1211,8 @@ fn render_backends_table(
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(pal.fg(pal.blue))
-        .title(Span::styled(title, pal.bold(pal.blue)));
+        .border_style(pal.fg(pal.card_border(pal.blue)))
+        .title(Span::styled(title, pal.bold(pal.card_title(pal.blue))));
 
     if let Some(notice) = app.notice.as_ref() {
         let n_color = match notice.kind {
@@ -1088,7 +1269,8 @@ fn render_backends_table(
 }
 
 fn format_alarm_cell(b: &BackendStatus, wide: bool, pal: &Palette) -> Cell<'static> {
-    if !b.draining && !b.has_alarm() && b.restarts_total == 0 {
+    let is_down = b.health == HealthState::Unhealthy;
+    if !is_down && !b.draining && !b.has_alarm() && b.restarts_total == 0 {
         return Cell::from(Span::styled(
             if wide { "✓ ok" } else { "✓" },
             pal.dim_style(),
@@ -1101,6 +1283,16 @@ fn format_alarm_cell(b: &BackendStatus, wide: bool, pal: &Palette) -> Cell<'stat
         }
         parts.push(Span::styled(label, pal.bold(color)));
     };
+    if is_down {
+        push_part(
+            if wide {
+                "DOWN".to_owned()
+            } else {
+                "DN".to_owned()
+            },
+            pal.rose,
+        );
+    }
     if b.draining {
         push_part(
             if wide {
@@ -1181,8 +1373,8 @@ fn render_sparklines_panel(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(pal.fg(pal.magenta))
-        .title(Span::styled(title, pal.bold(pal.magenta)));
+        .border_style(pal.fg(pal.card_border(pal.magenta)))
+        .title(Span::styled(title, pal.bold(pal.card_title(pal.magenta))));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1257,10 +1449,10 @@ fn render_traffic_and_aliases_panel(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(pal.fg(pal.cyan))
+        .border_style(pal.fg(pal.card_border(pal.cyan)))
         .title(Span::styled(
             format!(" Traffic Share ({} reqs) & Aliases ", snap.total_routed),
-            pal.bold(pal.cyan),
+            pal.bold(pal.card_title(pal.cyan)),
         ));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1284,6 +1476,7 @@ fn render_traffic_and_aliases_panel(
 
     for (idx, b) in snap.backends.iter().take(max_backend_lines).enumerate() {
         let accent = pal.backend_accent(idx);
+        let bar_color = pal.bar_accent(idx);
         let share = if total > 0 {
             (b.routed_total as f64 / total as f64).clamp(0.0, 1.0)
         } else {
@@ -1297,7 +1490,7 @@ fn render_traffic_and_aliases_panel(
         let name = truncate_chars(&b.id, label_w);
         lines.push(Line::from(vec![
             Span::styled(format!("{name:<label_w$} "), pal.bold(accent)),
-            Span::styled("█".repeat(filled), pal.fg(accent)),
+            Span::styled("█".repeat(filled), pal.fg(bar_color)),
             Span::styled("░".repeat(empty), pal.fg(pal.border)),
             Span::styled(
                 format!(" {:>4} ({:>4.1}%)", b.routed_total, share * 100.0),

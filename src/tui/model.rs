@@ -3,6 +3,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use clap::ValueEnum;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use http::header::{ACCEPT, AUTHORIZATION, HeaderValue};
 use http::{Request, StatusCode};
@@ -33,6 +34,59 @@ pub struct TargetSpec {
     pub admin_url: Option<String>,
 }
 
+/// Color theme for `iris top` (`slate` toned-down default; cycle live with `t`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum TopTheme {
+    /// Toned-down dark slate with calm uniform borders and semantic status accents (default).
+    #[default]
+    Slate,
+    /// Cool muted arctic Nordic palette.
+    Nord,
+    /// Warm retro amber/gold terminal palette.
+    Amber,
+    /// High-contrast grayscale monochrome (zero chroma).
+    #[value(alias = "monochrome")]
+    Mono,
+    /// Full vibrant multi-color Iris Prism rainbow theme.
+    #[value(alias = "rainbow")]
+    Prism,
+}
+
+impl TopTheme {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Slate => Self::Nord,
+            Self::Nord => Self::Amber,
+            Self::Amber => Self::Mono,
+            Self::Mono => Self::Prism,
+            Self::Prism => Self::Slate,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Slate => "slate",
+            Self::Nord => "nord",
+            Self::Amber => "amber",
+            Self::Mono => "mono",
+            Self::Prism => "prism",
+        }
+    }
+
+    pub fn parse_name(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "slate" => Ok(Self::Slate),
+            "nord" => Ok(Self::Nord),
+            "amber" => Ok(Self::Amber),
+            "mono" | "monochrome" => Ok(Self::Mono),
+            "prism" | "rainbow" => Ok(Self::Prism),
+            other => Err(format!(
+                "unknown theme '{other}': expected one of slate, nord, amber, mono, prism"
+            )),
+        }
+    }
+}
+
 /// Configuration for `iris top`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TopConfig {
@@ -40,6 +94,7 @@ pub struct TopConfig {
     pub interval_ms: u64,
     pub once: bool,
     pub no_color: bool,
+    pub theme: TopTheme,
     pub admin_token: Option<String>,
 }
 
@@ -50,6 +105,7 @@ impl fmt::Debug for TopConfig {
             .field("interval_ms", &self.interval_ms)
             .field("once", &self.once)
             .field("no_color", &self.no_color)
+            .field("theme", &self.theme)
             .field(
                 "admin_token",
                 &self.admin_token.as_ref().map(|_| "[REDACTED]"),
@@ -856,6 +912,7 @@ pub struct TopApp {
     pub target_url: String,
     pub interval_ms: u64,
     pub no_color: bool,
+    pub theme: TopTheme,
     pub paused: bool,
     pub compact_mode: bool,
     pub sort_mode: SortMode,
@@ -904,6 +961,7 @@ impl TopApp {
             target_url,
             interval_ms: clamp_interval_ms(interval_ms),
             no_color,
+            theme: TopTheme::default(),
             paused: false,
             compact_mode: false,
             sort_mode: SortMode::Config,
@@ -1285,6 +1343,9 @@ impl TopApp {
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 self.sort_mode = self.sort_mode.next();
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                self.theme = self.theme.next();
             }
             _ => {}
         }

@@ -729,11 +729,97 @@ async fn interactive_backend_selection_and_live_drain_undrain_toggle() {
             interval_ms: 250,
             once: false,
             no_color: true,
+            theme: iris::tui::TopTheme::Slate,
             admin_token: Some("super-secret-value-xyz".to_owned()),
         }
     );
     assert!(dbg_cfg.contains("[REDACTED]"));
     assert!(!dbg_cfg.contains("super-secret-value-xyz"));
+
+    // Theme default is toned-down `slate`; `t` cycles Slate -> Nord -> Amber -> Mono -> Prism -> Slate.
+    assert_eq!(iris::tui::TopTheme::default(), iris::tui::TopTheme::Slate);
+    assert_eq!(
+        iris::tui::TopTheme::parse_name("NORD").unwrap(),
+        iris::tui::TopTheme::Nord
+    );
+    assert_eq!(
+        iris::tui::TopTheme::parse_name("monochrome").unwrap(),
+        iris::tui::TopTheme::Mono
+    );
+    assert!(iris::tui::TopTheme::parse_name("invalid").is_err());
+    {
+        let mut themed = TopApp::new("http://127.0.0.1:8055".to_owned(), 250, false);
+        themed.apply_snapshot(sample_idle_4_backend_snapshot());
+        assert_eq!(themed.theme, iris::tui::TopTheme::Slate);
+        let slate_frame = render_once_frame(&themed, 120, 30);
+        assert!(
+            slate_frame.contains("─"),
+            "slate theme should use calm thin rule"
+        );
+        assert!(slate_frame.contains("slate"));
+
+        for expected in [
+            iris::tui::TopTheme::Nord,
+            iris::tui::TopTheme::Amber,
+            iris::tui::TopTheme::Mono,
+            iris::tui::TopTheme::Prism,
+            iris::tui::TopTheme::Slate,
+        ] {
+            let key = if expected == iris::tui::TopTheme::Prism {
+                KeyEvent::new_with_kind(
+                    KeyCode::Char('T'),
+                    KeyModifiers::SHIFT,
+                    KeyEventKind::Press,
+                )
+            } else {
+                key_press(KeyCode::Char('t'))
+            };
+            assert_eq!(themed.handle_key_action(key), TopAction::None);
+            assert_eq!(themed.theme, expected);
+            let f = render_once_frame(&themed, 120, 30);
+            assert!(f.contains(expected.label()));
+            if expected == iris::tui::TopTheme::Prism {
+                assert!(f.contains("━"), "prism theme should use rainbow heavy rule");
+                assert_ne!(f, slate_frame);
+            }
+        }
+
+        // Ctrl+T and Alt+T must NOT change the theme.
+        for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            let ev = KeyEvent::new_with_kind(KeyCode::Char('t'), mods, KeyEventKind::Press);
+            assert_eq!(themed.handle_key_action(ev), TopAction::None);
+            assert_eq!(themed.theme, iris::tui::TopTheme::Slate);
+        }
+
+        // Single-cluster 80x24 with compact + weight + 5-char theme does not clip `[t]slate`.
+        themed.no_color = true;
+        themed.compact_mode = true;
+        themed.sort_mode = iris::tui::SortMode::Weight;
+        let narrow_single = render_once_frame(&themed, 80, 24);
+        assert!(narrow_single.contains("[t]slate"));
+
+        // `--no-color` emits zero ANSI escapes and `[soft-pd]` pills across ALL 5 themes,
+        // and unhealthy backends remain visually distinct via `✕` and `DOWN`.
+        let mut down_app = TopApp::new("http://127.0.0.1:8055".to_owned(), 250, true);
+        down_app.apply_snapshot(sample_heavy_pressure_snapshot());
+        for theme in [
+            iris::tui::TopTheme::Slate,
+            iris::tui::TopTheme::Nord,
+            iris::tui::TopTheme::Amber,
+            iris::tui::TopTheme::Mono,
+            iris::tui::TopTheme::Prism,
+        ] {
+            down_app.theme = theme;
+            let plain = render_once_frame(&down_app, 120, 34);
+            assert!(
+                !plain.contains('\x1b'),
+                "no_color leaked ANSI for {theme:?}"
+            );
+            assert!(plain.contains("[soft-pd]"));
+            assert!(plain.contains("✕ bulk-pair-b"));
+            assert!(plain.contains("DOWN"));
+        }
+    }
 
     // Empty `{}` JSON must NOT deserialize as a valid BackendToggleResult.
     assert!(serde_json::from_str::<iris::tui::BackendToggleResult>("{}").is_err());

@@ -99,7 +99,7 @@ struct Cli {
 #[cfg(feature = "tui")]
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Live colorful prism terminal dashboard for one or more running iris instances.
+    /// Live multi-cluster terminal dashboard for one or more running iris instances.
     Top(TopArgs),
 }
 
@@ -123,9 +123,45 @@ struct TopArgs {
     #[arg(long, default_value_t = false)]
     once: bool,
 
+    /// Color theme (`slate` toned-down default, `nord`, `amber`, `mono`, `prism`; cycle live with `t`).
+    /// Falls back to `IRIS_THEME` env var when omitted.
+    #[arg(long, value_enum, ignore_case = true)]
+    theme: Option<iris::tui::TopTheme>,
+
     /// Disable ANSI colors (also respects NO_COLOR environment variable).
     #[arg(long, default_value_t = false)]
     no_color: bool,
+}
+
+#[cfg(feature = "tui")]
+fn resolve_top_theme(
+    cli_theme: Option<iris::tui::TopTheme>,
+) -> Result<iris::tui::TopTheme, String> {
+    resolve_top_theme_with_env(cli_theme, std::env::var("IRIS_THEME"))
+}
+
+#[cfg(feature = "tui")]
+fn resolve_top_theme_with_env(
+    cli_theme: Option<iris::tui::TopTheme>,
+    env_theme: Result<String, std::env::VarError>,
+) -> Result<iris::tui::TopTheme, String> {
+    if let Some(t) = cli_theme {
+        return Ok(t);
+    }
+    match env_theme {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(iris::tui::TopTheme::default())
+            } else {
+                iris::tui::TopTheme::parse_name(trimmed)
+            }
+        }
+        Err(std::env::VarError::NotPresent) => Ok(iris::tui::TopTheme::default()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("IRIS_THEME environment variable is not valid UTF-8".to_owned())
+        }
+    }
 }
 
 fn resolve_admin_token(
@@ -183,6 +219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(feature = "tui")]
     if let Some(Command::Top(top)) = cli.command {
+        let theme = resolve_top_theme(top.theme)?;
         let admin_token = if top.once && top.admin_token_file.is_none() {
             None
         } else {
@@ -193,6 +230,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             interval_ms: top.interval_ms,
             once: top.once,
             no_color: top.no_color,
+            theme,
             admin_token,
         };
         return iris::tui::run_top(cfg).await;
@@ -554,6 +592,7 @@ mod tests {
             Some(Command::Top(top)) => {
                 assert!(top.urls.is_empty());
                 assert_eq!(top.interval_ms, iris::tui::DEFAULT_INTERVAL_MS);
+                assert!(top.theme.is_none());
                 assert!(!top.once);
                 assert!(!top.no_color);
             }
@@ -567,6 +606,8 @@ mod tests {
             "spark=192.0.2.20:8050,admin=127.0.0.1:9050",
             "--admin-token-file",
             "admin.token",
+            "--theme",
+            "nord",
             "--interval-ms",
             "100",
             "--once",
@@ -583,6 +624,7 @@ mod tests {
                     ]
                 );
                 assert_eq!(top.admin_token_file, Some(PathBuf::from("admin.token")));
+                assert_eq!(top.theme, Some(iris::tui::TopTheme::Nord));
                 assert_eq!(top.interval_ms, 100);
                 assert!(top.once);
                 assert!(top.no_color);
@@ -595,6 +637,54 @@ mod tests {
         assert_eq!(spec.label, "spark");
         assert_eq!(spec.url, "http://192.0.2.20:8050");
         assert_eq!(spec.admin_url.as_deref(), Some("http://127.0.0.1:9050"));
+
+        // Case-insensitive and alias `--theme` CLI values match `IRIS_THEME` behavior.
+        for (raw, expected) in [
+            ("NORD", iris::tui::TopTheme::Nord),
+            ("monochrome", iris::tui::TopTheme::Mono),
+            ("RAINBOW", iris::tui::TopTheme::Prism),
+        ] {
+            let parsed = Cli::try_parse_from(["iris", "top", "--theme", raw]).unwrap();
+            match parsed.command {
+                Some(Command::Top(top)) => assert_eq!(top.theme, Some(expected)),
+                None => panic!("expected Top"),
+            }
+        }
+
+        // `resolve_top_theme_with_env` precedence, fallback, case-insensitivity, and UTF-8 errors.
+        assert_eq!(
+            resolve_top_theme_with_env(
+                Some(iris::tui::TopTheme::Amber),
+                Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                    "bad"
+                ))),
+            )
+            .unwrap(),
+            iris::tui::TopTheme::Amber
+        );
+        assert_eq!(
+            resolve_top_theme_with_env(None, Err(std::env::VarError::NotPresent)).unwrap(),
+            iris::tui::TopTheme::Slate
+        );
+        assert_eq!(
+            resolve_top_theme_with_env(None, Ok("   ".to_owned())).unwrap(),
+            iris::tui::TopTheme::Slate
+        );
+        assert_eq!(
+            resolve_top_theme_with_env(None, Ok("  Nord ".to_owned())).unwrap(),
+            iris::tui::TopTheme::Nord
+        );
+        assert!(resolve_top_theme_with_env(None, Ok("neon".to_owned())).is_err());
+        assert!(
+            resolve_top_theme_with_env(
+                None,
+                Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                    "bad"
+                ))),
+            )
+            .unwrap_err()
+            .contains("not valid UTF-8")
+        );
     }
 
     #[test]

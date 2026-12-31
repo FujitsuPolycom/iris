@@ -90,6 +90,7 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
     let timeout = Duration::from_secs(3);
     let client = build_http_client(timeout);
     let mut app = TopApp::new_multi(specs, interval_ms, no_color);
+    app.theme = cfg.theme;
     let target_urls: Vec<String> = app.targets.iter().map(|t| t.url.clone()).collect();
 
     if cfg.once {
