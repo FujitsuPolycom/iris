@@ -60,6 +60,7 @@ struct MockBackend {
     use_gates: Arc<AtomicBool>,
     last_chat_body: Arc<Mutex<Option<serde_json::Value>>>,
     last_request_id: Arc<Mutex<Option<String>>>,
+    last_headers: Arc<Mutex<Vec<(String, String)>>>,
     uptime_metric: Arc<AtomicU64>,
     shutdown: Arc<Notify>,
 }
@@ -87,6 +88,8 @@ impl MockBackend {
         let use_gates = Arc::new(AtomicBool::new(false));
         let last_chat_body = Arc::new(Mutex::new(None));
         let last_request_id = Arc::new(Mutex::new(None));
+        let last_headers = Arc::new(Mutex::new(Vec::new()));
+        let response_seq = Arc::new(AtomicU64::new(0));
         let uptime_metric = Arc::new(AtomicU64::new(1200));
         let shutdown = Arc::new(Notify::new());
 
@@ -102,6 +105,8 @@ impl MockBackend {
         let ug_c = Arc::clone(&use_gates);
         let last_body_c = Arc::clone(&last_chat_body);
         let last_req_id_c = Arc::clone(&last_request_id);
+        let last_headers_c = Arc::clone(&last_headers);
+        let response_seq_c = Arc::clone(&response_seq);
         let uptime_c = Arc::clone(&uptime_metric);
         let shut_c = Arc::clone(&shutdown);
 
@@ -128,6 +133,8 @@ impl MockBackend {
                         let ug = Arc::clone(&ug_c);
                         let last_body = Arc::clone(&last_body_c);
                         let last_req_id = Arc::clone(&last_req_id_c);
+                        let last_headers = Arc::clone(&last_headers_c);
+                        let response_seq = Arc::clone(&response_seq_c);
                         let uptime = Arc::clone(&uptime_c);
                         let shut = Arc::clone(&shut_c);
                         tokio::spawn(async move {
@@ -144,6 +151,8 @@ impl MockBackend {
                                 let ug = Arc::clone(&ug);
                                 let last_body = Arc::clone(&last_body);
                                 let last_req_id = Arc::clone(&last_req_id);
+                                let last_headers = Arc::clone(&last_headers);
+                                let response_seq = Arc::clone(&response_seq);
                                 let uptime = Arc::clone(&uptime);
                                 async move {
                                     if !alive.load(Ordering::Acquire) {
@@ -154,8 +163,22 @@ impl MockBackend {
                                                 .unwrap(),
                                         );
                                     }
+                                    let method = req.method().clone();
                                     let path = req.uri().path().to_owned();
                                     let query = req.uri().query().unwrap_or("").to_owned();
+                                    if path.starts_with("/v1/")
+                                        && let Ok(mut guard) = last_headers.lock()
+                                    {
+                                        *guard = req
+                                            .headers()
+                                            .iter()
+                                            .filter_map(|(k, v)| {
+                                                v.to_str()
+                                                    .ok()
+                                                    .map(|s| (k.as_str().to_owned(), s.to_owned()))
+                                            })
+                                            .collect();
+                                    }
                                     if let Some(rid) = req
                                         .headers()
                                         .get(HEADER_REQUEST_ID)
@@ -348,6 +371,140 @@ impl MockBackend {
                                                 .body(ChannelBody { rx })
                                                 .unwrap())
                                         }
+                                        "/v1/responses" => {
+                                            let parsed = serde_json::from_slice::<serde_json::Value>(&body_bytes).ok();
+                                            if let Some(ref val) = parsed
+                                                && let Ok(mut guard) = last_body.lock()
+                                            {
+                                                *guard = Some(val.clone());
+                                            }
+                                            reqs.fetch_add(1, Ordering::AcqRel);
+                                            let seq = response_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                            let resp_id = format!("resp_{name}_{seq}");
+                                            let stream = parsed
+                                                .as_ref()
+                                                .and_then(|v| v.get("stream"))
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false);
+                                            let test_mode = parsed
+                                                .as_ref()
+                                                .and_then(|v| v.get("metadata"))
+                                                .and_then(|m| m.get("test_mode"))
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            if test_mode == "error_500" {
+                                                let body = format!(
+                                                    "{{\"id\":\"resp_err_{seq}\",\"error\":\"boom\"}}"
+                                                );
+                                                let _ = tx.send(Bytes::from(body)).await;
+                                                return Ok(Response::builder()
+                                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                                    .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                                                    .body(ChannelBody { rx })
+                                                    .unwrap());
+                                            }
+                                            if test_mode == "gzip_body" {
+                                                let body = format!(
+                                                    "{{\"id\":\"resp_gzip_{seq}\",\"object\":\"response\"}}"
+                                                );
+                                                let _ = tx.send(Bytes::from(body)).await;
+                                                return Ok(Response::builder()
+                                                    .status(StatusCode::OK)
+                                                    .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                                                    .header("content-encoding", HeaderValue::from_static("identity"))
+                                                    .header("content-encoding", HeaderValue::from_static("gzip"))
+                                                    .body(ChannelBody { rx })
+                                                    .unwrap());
+                                            }
+                                            if test_mode == "oversize_sse" {
+                                                // >18 KiB `response.created` SSE line split across 4 KiB chunks,
+                                                // with 3-byte UTF-8 `—` chars straddling byte 16,384!
+                                                let pad = "é—".repeat(4500);
+                                                let ev_full = format!(
+                                                    "event: response.created\ndata: {{\"type\":\"response.created\",\"sequence_number\":0,\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"instructions\":\"{pad}\"}}}}\n\ndata: [DONE]\n\n"
+                                                );
+                                                let raw_bytes = ev_full.into_bytes();
+                                                tokio::spawn(async move {
+                                                    for chunk in raw_bytes.chunks(4096) {
+                                                        let _ = tx.send(Bytes::copy_from_slice(chunk)).await;
+                                                        tokio::time::sleep(Duration::from_millis(2)).await;
+                                                    }
+                                                });
+                                                return Ok(Response::builder()
+                                                    .status(StatusCode::OK)
+                                                    .header(CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"))
+                                                    .body(ChannelBody { rx })
+                                                    .unwrap());
+                                            }
+                                            if stream {
+                                                let ev_full = format!(
+                                                    "event: response.created\ndata: {{\"type\":\"response.created\",\"sequence_number\":0,\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\"}}}}\n\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}}\n\ndata: [DONE]\n\n"
+                                                );
+                                                // Split right in the middle of the JSON response ID to test chunk-boundary SSE sniffing!
+                                                let split_at = ev_full.find(&resp_id).unwrap_or(20) + 6;
+                                                let part1 = ev_full.as_bytes()[..split_at].to_vec();
+                                                let part2 = ev_full.as_bytes()[split_at..].to_vec();
+                                                tokio::spawn(async move {
+                                                    let _ = tx.send(Bytes::from(part1)).await;
+                                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                                    let _ = tx.send(Bytes::from(part2)).await;
+                                                });
+                                                Ok(Response::builder()
+                                                    .status(StatusCode::OK)
+                                                    .header(CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"))
+                                                    .body(ChannelBody { rx })
+                                                    .unwrap())
+                                            } else {
+                                                // Place a nested `output[0].id` BEFORE the top-level `"id"` to verify
+                                                // the depth-aware JSON sniffer never captures a nested item ID!
+                                                let body = format!(
+                                                    "{{\"object\":\"response\",\"output\":[{{\"id\":\"msg_nested_{seq}\",\"text\":\"{{not a brace}}\"}}],\"id\":\"{resp_id}\",\"backend\":\"{name}\"}}"
+                                                );
+                                                let split_at = body.find(&resp_id).unwrap_or(10) + 5;
+                                                let part1 = body.as_bytes()[..split_at].to_vec();
+                                                let part2 = body.as_bytes()[split_at..].to_vec();
+                                                tokio::spawn(async move {
+                                                    let _ = tx.send(Bytes::from(part1)).await;
+                                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                                    let _ = tx.send(Bytes::from(part2)).await;
+                                                });
+                                                Ok(Response::builder()
+                                                    .status(StatusCode::OK)
+                                                    .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                                                    .body(ChannelBody { rx })
+                                                    .unwrap())
+                                            }
+                                        }
+                                        p if p.starts_with("/v1/responses/") => {
+                                            reqs.fetch_add(1, Ordering::AcqRel);
+                                            if p.contains("missing_404") {
+                                                let _ = tx
+                                                    .send(Bytes::from_static(
+                                                        b"{\"error\":\"not found\"}",
+                                                    ))
+                                                    .await;
+                                                return Ok(Response::builder()
+                                                    .status(StatusCode::NOT_FOUND)
+                                                    .header(
+                                                        CONTENT_TYPE,
+                                                        HeaderValue::from_static("application/json"),
+                                                    )
+                                                    .body(ChannelBody { rx })
+                                                    .unwrap());
+                                            }
+                                            let body = serde_json::json!({
+                                                "backend": name,
+                                                "method": method.as_str(),
+                                                "path": p,
+                                                "deleted": method == Method::DELETE,
+                                            });
+                                            let _ = tx.send(Bytes::from(serde_json::to_vec(&body).unwrap())).await;
+                                            Ok(Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                                                .body(ChannelBody { rx })
+                                                .unwrap())
+                                        }
                                         "/v1/tokenize" => {
                                             let _ = tx.send(Bytes::from(format!("{{\"tokens\":[1,2,3],\"backend\":\"{name}\"}}"))).await;
                                             Ok(Response::builder()
@@ -385,6 +542,7 @@ impl MockBackend {
             use_gates,
             last_chat_body,
             last_request_id,
+            last_headers,
             uptime_metric,
             shutdown,
         }
@@ -2365,6 +2523,416 @@ async fn integration_backend_restart_auto_clears_warm_prefix_via_poll() {
     )
     .unwrap();
     assert!(prom_text.contains("iris_backend_restarts_total{backend=\"pair-a\"} 1\n"));
+
+    shutdown.notify_waiters();
+    b0.stop();
+    b1.stop();
+}
+
+#[tokio::test]
+async fn integration_strips_browser_origin_and_sec_fetch_headers_upstream() {
+    let b0 = MockBackend::start("pair-a", 16, 0).await;
+
+    let (addr, _state, shutdown) = start_router(
+        vec![("pair-a", b0.url())],
+        RouterConfig::default(),
+        ProxyConfig {
+            metrics_interval: Duration::ZERO,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let client = test_client();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{addr}/v1/chat/completions"))
+        .header(CONTENT_TYPE, "application/json")
+        .header(AUTHORIZATION, "Bearer client-api-key")
+        .header("origin", "https://webui.example.test")
+        .header("sec-fetch-site", "same-site")
+        .header("sec-fetch-mode", "cors")
+        .header("sec-fetch-dest", "empty")
+        .header("x-custom-trace", "keep-me")
+        .body(Full::new(Bytes::from(
+            r#"{"model":"NemoChonk-Test","messages":[{"role":"user","content":"hi"}]}"#,
+        )))
+        .unwrap();
+
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.into_body().collect().await.unwrap();
+
+    let seen = b0.last_headers.lock().unwrap().clone();
+    assert!(
+        !seen.iter().any(|(k, _)| k == "origin"),
+        "Origin header must be stripped before upstream forwarding"
+    );
+    assert!(
+        !seen.iter().any(|(k, _)| k.starts_with("sec-fetch-")),
+        "Sec-Fetch-* headers must be stripped before upstream forwarding"
+    );
+    assert!(
+        seen.iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer client-api-key"),
+        "Authorization header must be preserved"
+    );
+    assert!(
+        seen.iter()
+            .any(|(k, v)| k == "x-custom-trace" && v == "keep-me"),
+        "custom client headers must be preserved"
+    );
+
+    shutdown.notify_waiters();
+    b0.stop();
+}
+
+#[tokio::test]
+async fn integration_stateful_responses_pinning_json_sse_crud_drain_restart_and_failover() {
+    let b0 = MockBackend::start("pair-a", 16, 0).await;
+    let b1 = MockBackend::start("pair-b", 16, 0).await;
+
+    let (addr, state, shutdown) = start_router(
+        vec![("pair-a", b0.url()), ("pair-b", b1.url())],
+        RouterConfig::default(),
+        ProxyConfig {
+            metrics_interval: Duration::ZERO,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let client = test_client();
+
+    // 1. Non-streaming JSON `POST /v1/responses` (chunk-split + nested `output[0].id` before
+    // top-level `"id"`) lands on pair-a and pins ONLY the top-level response ID `resp_pair-a_1`.
+    let r1 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/responses"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"model":"NemoChonk-Test","input":"Turn one"}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.headers().get(HEADER_ROUTER_BACKEND).unwrap(), "pair-a");
+    let r1_body = r1.into_body().collect().await.unwrap().to_bytes();
+    let r1_json: serde_json::Value = serde_json::from_slice(&r1_body).unwrap();
+    assert_eq!(r1_json["id"], "resp_pair-a_1");
+    assert_eq!(state.router.response_pins().get("resp_pair-a_1"), Some(0));
+    assert_eq!(
+        state.router.response_pins().get("msg_nested_1"),
+        None,
+        "nested output item id must never be pinned"
+    );
+
+    // 2. Streaming SSE `POST /v1/responses` with `response.created` split mid-ID lands on pair-b
+    // (load-balanced away from pair-a) and pins `resp_pair-b_1` zero-copy.
+    let r2 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/responses"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"model":"NemoChonk-Test","stream":true,"input":"Different prompt"}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r2.headers().get(HEADER_ROUTER_BACKEND).unwrap(), "pair-b");
+    let _ = r2.into_body().collect().await.unwrap();
+    assert_eq!(state.router.response_pins().get("resp_pair-b_1"), Some(1));
+
+    // 3. Follow-up `POST /v1/responses` with `previous_response_id: resp_pair-a_1` MUST pin to
+    // pair-a (`x-iris-reason: response-pin`) even when pair-a has higher active load and zero
+    // shared text prefix!
+    let busy_a = state.router.acquire(None, 1u64 << 1).unwrap();
+    assert_eq!(busy_a.backend_idx(), 0);
+    let r3 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/responses"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"model":"NemoChonk-Test","previous_response_id":"resp_pair-a_1","input":"Follow up"}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert_eq!(r3.headers().get(HEADER_ROUTER_BACKEND).unwrap(), "pair-a");
+    assert_eq!(
+        r3.headers().get(HEADER_ROUTER_REASON).unwrap(),
+        "response-pin"
+    );
+    let _ = r3.into_body().collect().await.unwrap();
+    assert_eq!(state.router.response_pins().get("resp_pair-a_2"), Some(0));
+    busy_a.mark_completed();
+    drop(busy_a);
+
+    // 4. `GET /v1/responses/{id}`, `/input_items`, and `POST /cancel` route to owning pair-b
+    // even while pair-b is draining; meanwhile a new `POST /v1/responses` with
+    // `previous_response_id` avoids draining pair-b and lands on healthy pair-a!
+    state
+        .router
+        .set_backend_draining("pair-b", true, false)
+        .unwrap();
+    for (method, path) in [
+        (Method::GET, "/v1/responses/resp_pair-b_1"),
+        (Method::GET, "/v1/responses/resp_pair-b_1/input_items"),
+        (Method::POST, "/v1/responses/resp_pair-b_1/cancel"),
+    ] {
+        let resp = client
+            .request(
+                Request::builder()
+                    .method(method)
+                    .uri(format!("http://{addr}{path}"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(HEADER_ROUTER_BACKEND).unwrap(), "pair-b");
+        assert_eq!(
+            resp.headers().get(HEADER_ROUTER_REASON).unwrap(),
+            "response-pin"
+        );
+        let _ = resp.into_body().collect().await.unwrap();
+    }
+
+    let post_draining = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/responses"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"model":"NemoChonk-Test","previous_response_id":"resp_pair-b_1","input":"Avoid draining"}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_draining.status(), StatusCode::OK);
+    assert_eq!(
+        post_draining.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+        "pair-a"
+    );
+    let _ = post_draining.into_body().collect().await.unwrap();
+
+    // 5. `DELETE /v1/responses/resp_pair-b_1` routes to pair-b AND evicts the pin on 200 OK.
+    let del = client
+        .request(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("http://{addr}/v1/responses/resp_pair-b_1"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    assert_eq!(del.headers().get(HEADER_ROUTER_BACKEND).unwrap(), "pair-b");
+    assert_eq!(
+        del.headers().get(HEADER_ROUTER_REASON).unwrap(),
+        "response-pin"
+    );
+    let _ = del.into_body().collect().await.unwrap();
+    assert_eq!(state.router.response_pins().get("resp_pair-b_1"), None);
+
+    // 6. Undrain pair-b, create a pin on pair-b, then simulate restart on pair-a ->
+    // pair-a's pins clear automatically while pair-b's pin remains intact.
+    state
+        .router
+        .set_backend_draining("pair-b", false, false)
+        .unwrap();
+    state.router.record_response_pin("resp_pair-b_live", 1);
+    b0.uptime_metric.store(1, Ordering::Release);
+    state.poll_all_once(false).await;
+    assert_eq!(state.router.response_pins().get("resp_pair-a_1"), None);
+    assert_eq!(state.router.response_pins().get("resp_pair-a_2"), None);
+    assert_eq!(
+        state.router.response_pins().get("resp_pair-b_live"),
+        Some(1)
+    );
+
+    // 7. If pinned pair-b dies before response headers, failover retries pair-a cleanly!
+    b1.stop();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let failover = client
+        .request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://{addr}/v1/responses/resp_pair-b_live"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failover.status(), StatusCode::OK);
+    assert_eq!(
+        failover.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+        "pair-a"
+    );
+    assert_eq!(
+        failover.headers().get(HEADER_ROUTER_REASON).unwrap(),
+        "fallback"
+    );
+    let _ = failover.into_body().collect().await.unwrap();
+
+    shutdown.notify_waiters();
+    b0.stop();
+}
+
+#[tokio::test]
+async fn integration_responses_oversize_sse_multi_target_alias_and_negative_guards() {
+    let b0 = MockBackend::start_with_model("pair-a", "Model-A", 16, 0).await;
+    let b1 = MockBackend::start_with_model("pair-b", "Model-B", 16, 0).await;
+
+    let (addr, state, shutdown) = start_router(
+        vec![("pair-a", b0.url()), ("pair-b", b1.url())],
+        RouterConfig {
+            aliases: vec![parse_model_alias("unified=Model-A|Model-B").unwrap()],
+            ..Default::default()
+        },
+        ProxyConfig {
+            metrics_interval: Duration::ZERO,
+            ..Default::default()
+        },
+    )
+    .await;
+    let client = test_client();
+
+    // 1. >18 KiB chunk-split `response.created` SSE line with multi-byte UTF-8 straddling 16 KiB
+    // MUST still pin `resp_pair-a_1` and rewrite multi-target alias `unified` -> `Model-A`.
+    let big_sse = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/responses"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"model":"unified","stream":true,"metadata":{"test_mode":"oversize_sse"},"input":"big tools"}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(big_sse.status(), StatusCode::OK);
+    assert_eq!(
+        big_sse.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+        "pair-a"
+    );
+    let _ = big_sse.into_body().collect().await.unwrap();
+    assert_eq!(state.router.response_pins().get("resp_pair-a_1"), Some(0));
+    assert_eq!(
+        b0.last_chat_body.lock().unwrap().as_ref().unwrap()["model"],
+        "Model-A"
+    );
+
+    // 2. Follow-up `POST /v1/responses` combining `previous_response_id` + multi-target alias
+    // pins to pair-a and rewrites `unified` -> `Model-A` (and works on pair-b -> `Model-B` too).
+    state.router.record_response_pin("resp_pinned_b1", 1);
+    let aliased_pin = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/v1/responses"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"model":"unified","previous_response_id":"resp_pinned_b1","input":"alias pin"}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(aliased_pin.status(), StatusCode::OK);
+    assert_eq!(
+        aliased_pin.headers().get(HEADER_ROUTER_BACKEND).unwrap(),
+        "pair-b"
+    );
+    assert_eq!(
+        aliased_pin.headers().get(HEADER_ROUTER_REASON).unwrap(),
+        "response-pin"
+    );
+    let _ = aliased_pin.into_body().collect().await.unwrap();
+    assert_eq!(
+        b1.last_chat_body.lock().unwrap().as_ref().unwrap()["model"],
+        "Model-B"
+    );
+
+    // 3. Negative pinning guards: 500 error and multi-header `Content-Encoding: gzip` must NOT pin.
+    let pins_before = state.router.response_pins().len();
+    for mode in ["error_500", "gzip_body"] {
+        let resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{addr}/v1/responses"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(format!(
+                        r#"{{"model":"Model-A","metadata":{{"test_mode":"{mode}"}},"input":"neg"}}"#
+                    ))))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = resp.into_body().collect().await.unwrap();
+    }
+    assert_eq!(
+        state.router.response_pins().len(),
+        pins_before,
+        "5xx and non-identity Content-Encoding responses must not insert pins"
+    );
+
+    // 4. Negative DELETE eviction guards: 404 DELETE and DELETE on `/cancel` subpath must NOT evict.
+    state.router.record_response_pin("resp_missing_404", 0);
+    let del_404 = client
+        .request(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("http://{addr}/v1/responses/resp_missing_404"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_404.status(), StatusCode::NOT_FOUND);
+    let _ = del_404.into_body().collect().await.unwrap();
+    assert_eq!(
+        state.router.response_pins().get("resp_missing_404"),
+        Some(0),
+        "non-2xx DELETE must not evict pin"
+    );
+
+    let del_subpath = client
+        .request(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("http://{addr}/v1/responses/resp_pinned_b1/cancel"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_subpath.status(), StatusCode::OK);
+    let _ = del_subpath.into_body().collect().await.unwrap();
+    assert_eq!(
+        state.router.response_pins().get("resp_pinned_b1"),
+        Some(1),
+        "DELETE on subpath must not evict pin"
+    );
 
     shutdown.notify_waiters();
     b0.stop();

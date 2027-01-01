@@ -2974,3 +2974,208 @@ fn request_id_resolution_preserves_valid_and_replaces_invalid() {
     );
     assert!(bad_url.is_err());
 }
+
+#[test]
+fn response_pin_lru_validation_eviction_and_backend_isolation() {
+    use iris::prefix::{
+        MAX_RESPONSE_ID_LEN, ResponsePinIndex, extract_request_prefix_from_value,
+        is_valid_response_id,
+    };
+
+    assert!(is_valid_response_id("resp_01abc-DEF.2:3"));
+    assert!(!is_valid_response_id(""));
+    assert!(!is_valid_response_id("."));
+    assert!(!is_valid_response_id(".."));
+    assert!(!is_valid_response_id("resp/1"));
+    assert!(!is_valid_response_id("resp\\1"));
+    assert!(!is_valid_response_id("resp?a=1"));
+    assert!(!is_valid_response_id("resp#frag"));
+    assert!(!is_valid_response_id("resp%201"));
+    assert!(!is_valid_response_id("resp;1"));
+    assert!(!is_valid_response_id("resp 1"));
+    assert!(!is_valid_response_id(&"r".repeat(MAX_RESPONSE_ID_LEN + 1)));
+    assert!(is_valid_response_id(&"r".repeat(MAX_RESPONSE_ID_LEN)));
+
+    // Capacity 1 edge case: eviction & replacement work without panic.
+    let cap1 = ResponsePinIndex::new(1);
+    assert_eq!(cap1.capacity(), 1);
+    cap1.insert("resp_a", 0);
+    assert_eq!(cap1.get("resp_a"), Some(0));
+    cap1.insert("resp_b", 1);
+    assert_eq!(cap1.len(), 1);
+    assert_eq!(cap1.get("resp_a"), None);
+    assert_eq!(cap1.get("resp_b"), Some(1));
+
+    // LRU promotion on get(), update in-place, remove(), and clear_backend() isolation.
+    let pins = ResponsePinIndex::new(3);
+    pins.insert("resp_1", 0);
+    pins.insert("resp_2", 1);
+    pins.insert("resp_3", 0);
+    // Touch resp_1 so resp_2 becomes the LRU victim.
+    assert_eq!(pins.get("resp_1"), Some(0));
+    pins.insert("resp_4", 1);
+    assert_eq!(pins.len(), 3);
+    assert_eq!(pins.get("resp_2"), None);
+    assert_eq!(pins.get("resp_1"), Some(0));
+    assert_eq!(pins.get("resp_3"), Some(0));
+    assert_eq!(pins.get("resp_4"), Some(1));
+
+    // Updating an existing key reassigns backend ownership and promotes it to MRU.
+    pins.insert("resp_3", 1);
+    assert_eq!(pins.len(), 3);
+    assert_eq!(pins.get("resp_3"), Some(1));
+    // Re-touch resp_4 so resp_1 becomes the LRU victim; inserting resp_5 evicts resp_1.
+    assert_eq!(pins.get("resp_4"), Some(1));
+    pins.insert("resp_5", 0);
+    assert_eq!(pins.get("resp_1"), None);
+    assert_eq!(pins.get("resp_3"), Some(1));
+    assert_eq!(pins.get("resp_4"), Some(1));
+    assert_eq!(pins.get("resp_5"), Some(0));
+
+    // Clear only backend 0; backend 1's pins remain intact.
+    pins.clear_backend(0);
+    assert_eq!(pins.len(), 2);
+    assert_eq!(pins.get("resp_5"), None);
+    assert_eq!(pins.get("resp_3"), Some(1));
+    assert_eq!(pins.get("resp_4"), Some(1));
+
+    // Remove frees slot cleanly and rejects repeated removal.
+    assert!(pins.remove("resp_3"));
+    assert!(pins.remove("resp_4"));
+    assert!(!pins.remove("resp_4"));
+    assert!(pins.is_empty());
+
+    // Re-inserting after clear/remove reuses free-list slots up to capacity.
+    for i in 0..5 {
+        pins.insert(&format!("resp_reuse_{i}"), i % 2);
+    }
+    assert_eq!(pins.len(), 3);
+
+    // `extract_request_prefix` and `extract_request_prefix_from_value` extract identical
+    // `previous_response_id` across all malformed JSON types AND object-valued `output`
+    // items (`computer_call_output`).
+    let raw_ok = serde_json::to_vec(&serde_json::json!({
+        "model": "NemoChonk",
+        "previous_response_id": "  resp_chain_42  ",
+        "input": "continue"
+    }))
+    .unwrap();
+    let val_ok: serde_json::Value = serde_json::from_slice(&raw_ok).unwrap();
+    let a_raw = extract_request_prefix(&raw_ok);
+    let a_val = extract_request_prefix_from_value(&val_ok);
+    assert_eq!(a_raw, a_val);
+    assert_eq!(a_raw.previous_response_id.as_deref(), Some("resp_chain_42"));
+
+    for bad_val in [
+        serde_json::Value::Null,
+        serde_json::json!(true),
+        serde_json::json!(12345),
+        serde_json::json!(3.5),
+        serde_json::json!(["resp_a"]),
+        serde_json::json!({"id": "resp_a"}),
+    ] {
+        let raw_bad_type = serde_json::to_vec(&serde_json::json!({
+            "model": "NemoChonk",
+            "previous_response_id": bad_val,
+            "input": "hello world"
+        }))
+        .unwrap();
+        let val_bad: serde_json::Value = serde_json::from_slice(&raw_bad_type).unwrap();
+        let b_raw = extract_request_prefix(&raw_bad_type);
+        let b_val = extract_request_prefix_from_value(&val_bad);
+        assert_eq!(b_raw, b_val);
+        assert_eq!(b_raw.previous_response_id, None);
+        assert!(b_raw.has_prefix());
+    }
+
+    // Object-valued `output` (OpenAI Responses `computer_call_output`) must preserve
+    // `previous_response_id`, `model`, and exact parity with `extract_request_prefix_from_value`.
+    let computer_call_raw = serde_json::to_vec(&serde_json::json!({
+        "model": "NemoChonk",
+        "previous_response_id": "resp_screen_9",
+        "input": [
+            {
+                "type": "computer_call_output",
+                "call_id": "call_1",
+                "output": {
+                    "type": "computer_screenshot",
+                    "image_url": "data:image/png;base64,AAAA"
+                }
+            },
+            {
+                "role": "user",
+                "content": "Click submit"
+            }
+        ]
+    }))
+    .unwrap();
+    let computer_call_val: serde_json::Value = serde_json::from_slice(&computer_call_raw).unwrap();
+    let cc_raw = extract_request_prefix(&computer_call_raw);
+    let cc_val = extract_request_prefix_from_value(&computer_call_val);
+    assert_eq!(cc_raw, cc_val);
+    assert_eq!(cc_raw.model.as_deref(), Some("NemoChonk"));
+    assert_eq!(
+        cc_raw.previous_response_id.as_deref(),
+        Some("resp_screen_9")
+    );
+    assert!(cc_raw.has_prefix());
+}
+
+#[test]
+fn router_response_pin_routing_draining_and_restart_clearing() {
+    let router = Router::new(two_specs(), RouterConfig::default()).unwrap();
+    router.record_response_pin("resp_on_b1", 1);
+    router.record_response_pin("resp_on_b0", 0);
+
+    // Even when backend 1 has higher in-flight load, `previous_response_id` pins to backend 1.
+    let busy_lease = router.acquire(None, 0).unwrap();
+    let busy_lease2 = router.acquire(None, 0).unwrap();
+    assert_eq!(busy_lease2.backend_idx(), 1);
+    let follow_req = extract_request_prefix(
+        &serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "previous_response_id": "resp_on_b1",
+            "input": "next turn"
+        }))
+        .unwrap(),
+    );
+    let pinned = router.acquire(Some(follow_req.clone()), 0).unwrap();
+    assert_eq!(pinned.backend_idx(), 1);
+    assert_eq!(pinned.reason(), RouteReason::ResponsePin);
+    pinned.mark_completed();
+    drop(pinned);
+    busy_lease.mark_completed();
+    busy_lease2.mark_completed();
+    drop(busy_lease);
+    drop(busy_lease2);
+
+    // Draining backend 1 stops new POST `previous_response_id` pinning (falls back to b0),
+    // while `acquire_for_response_id` (GET/DELETE/cancel) still reaches live draining b1.
+    router.set_backend_draining("pair-b", true, false).unwrap();
+    let post_while_draining = router.acquire(Some(follow_req), 0).unwrap();
+    assert_eq!(post_while_draining.backend_idx(), 0);
+    assert_ne!(post_while_draining.reason(), RouteReason::ResponsePin);
+    post_while_draining.mark_completed();
+    drop(post_while_draining);
+
+    let get_while_draining = router.acquire_for_response_id("resp_on_b1", 0).unwrap();
+    assert_eq!(get_while_draining.backend_idx(), 1);
+    assert_eq!(get_while_draining.reason(), RouteReason::ResponsePin);
+    get_while_draining.mark_completed();
+    drop(get_while_draining);
+
+    // Restarting backend 1 clears backend 1's response pin while keeping backend 0's pin.
+    router.set_backend_draining("pair-b", false, false).unwrap();
+    router.on_backend_restarted(1);
+    assert_eq!(router.response_pins().get("resp_on_b1"), None);
+    assert_eq!(router.response_pins().get("resp_on_b0"), Some(0));
+
+    // Metrics & status expose response-pin counters and LRU gauges.
+    let status = router.status_json();
+    assert_eq!(status["total_response_pins"], 2);
+    assert_eq!(status["response_pin_lru_entries"], 1);
+    let prom = router.render_prometheus_metrics();
+    assert!(prom.contains("iris_requests_total{backend=\"pair-b\",reason=\"response-pin\"} 2\n"));
+    assert!(prom.contains("iris_response_pins_total{backend=\"pair-b\"} 2\n"));
+    assert!(prom.contains("iris_response_pin_lru_entries 1\n"));
+}

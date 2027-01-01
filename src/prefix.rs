@@ -15,6 +15,32 @@ pub const TOKENS_PER_BLOCK: u64 = 64;
 /// Default bounded LRU capacity for prefix block hashes.
 pub const DEFAULT_PREFIX_LRU_ENTRIES: usize = 32_768;
 
+/// Default bounded LRU capacity for stateful `/v1/responses` replica pins.
+pub const DEFAULT_RESPONSE_PIN_LRU_ENTRIES: usize = 8_192;
+
+/// Maximum accepted `/v1/responses` ID length for replica pinning.
+pub const MAX_RESPONSE_ID_LEN: usize = 256;
+
+/// Validate an OpenAI/HyperFlare `/v1/responses` identifier (`1..=256` printable
+/// non-whitespace ASCII bytes without path/URL delimiters or dot segments).
+pub fn is_valid_response_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_RESPONSE_ID_LEN
+        && !matches!(id, "." | "..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b';'))
+}
+
+fn normalize_response_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if is_valid_response_id(trimmed) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
 /// Conservative estimated prefill tokens per multimodal image block.
 const ESTIMATED_TOKENS_PER_IMAGE: u64 = 256;
 
@@ -28,6 +54,8 @@ pub const MAX_BACKENDS: usize = 64;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrefixAnalysis {
     pub model: Option<String>,
+    /// Optional stateful `/v1/responses` parent response ID (`previous_response_id`).
+    pub previous_response_id: Option<String>,
     /// Chained 64-bit hashes of full 256-byte canonical blocks (`H_0, H_1, ...`).
     pub blocks: Vec<u64>,
     /// Message-boundary fallback anchors `(hash, byte_len)` for short multi-turn stickiness.
@@ -259,6 +287,22 @@ impl<'de> Deserialize<'de> for RawContent {
             fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
                 Ok(RawContent::Str(String::new()))
             }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawContent::Str(String::new()))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawContent::Str(String::new()))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawContent::Str(String::new()))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawContent::Str(String::new()))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(RawContent::Str(String::new()))
+            }
         }
         deserializer.deserialize_any(V)
     }
@@ -310,9 +354,56 @@ impl<'de> Deserialize<'de> for RawContentPart {
     }
 }
 
+fn deserialize_opt_string_tolerant<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an optional string")
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(V)
+}
+
 #[derive(Deserialize, Default)]
 struct RawRequest {
     model: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_tolerant")]
+    previous_response_id: Option<String>,
     reasoning_effort: Option<String>,
     reasoning: Option<RawReasoning>,
     tools: Option<serde_json::Value>,
@@ -324,6 +415,14 @@ struct RawRequest {
     prompt: Option<RawPrompt>,
 }
 
+#[derive(Deserialize, Default)]
+struct MinimalRequestMeta {
+    #[serde(default, deserialize_with = "deserialize_opt_string_tolerant")]
+    model: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_tolerant")]
+    previous_response_id: Option<String>,
+}
+
 /// Extract canonical prefix hashes and estimated prompt tokens directly from raw OpenAI JSON.
 ///
 /// Supports `/v1/chat/completions`, `/v1/completions`, and `/v1/responses`.
@@ -333,11 +432,20 @@ pub fn extract_request_prefix(body: &[u8]) -> PrefixAnalysis {
     if body.is_empty() {
         return PrefixAnalysis::default();
     }
-    let req: RawRequest = match serde_json::from_slice(body) {
-        Ok(r) => r,
-        Err(_) => return PrefixAnalysis::default(),
-    };
-    extract_from_raw_request(req)
+    match serde_json::from_slice::<RawRequest>(body) {
+        Ok(req) => extract_from_raw_request(req),
+        Err(_) => {
+            // Tolerant fallback: unexpected item schemas never silently drop model or response pinning.
+            serde_json::from_slice::<MinimalRequestMeta>(body)
+                .ok()
+                .map(|m| PrefixAnalysis {
+                    model: m.model,
+                    previous_response_id: normalize_response_id(m.previous_response_id.as_deref()),
+                    ..Default::default()
+                })
+                .unwrap_or_default()
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -365,6 +473,8 @@ pub fn extract_request_prefix_from_value(val: &serde_json::Value) -> PrefixAnaly
         return PrefixAnalysis::default();
     };
     let model = obj.get("model").and_then(|v| v.as_str()).map(str::to_owned);
+    let previous_response_id =
+        normalize_response_id(obj.get("previous_response_id").and_then(|v| v.as_str()));
     let reasoning_effort = obj
         .get("reasoning_effort")
         .and_then(|v| v.as_str())
@@ -443,6 +553,7 @@ pub fn extract_request_prefix_from_value(val: &serde_json::Value) -> PrefixAnaly
 
     finalize_prefix_analysis(
         model,
+        previous_response_id,
         tools_hash.as_ref(),
         reasoning_effort.unwrap_or(""),
         core_params_hash.as_ref(),
@@ -454,6 +565,7 @@ pub fn extract_request_prefix_from_value(val: &serde_json::Value) -> PrefixAnaly
 }
 
 fn extract_from_raw_request(req: RawRequest) -> PrefixAnalysis {
+    let previous_response_id = normalize_response_id(req.previous_response_id.as_deref());
     let reasoning_effort = req.reasoning_effort.or(match req.reasoning {
         Some(RawReasoning::Str(s)) => Some(s),
         Some(RawReasoning::Obj { effort }) => effort,
@@ -521,6 +633,7 @@ fn extract_from_raw_request(req: RawRequest) -> PrefixAnalysis {
 
     finalize_prefix_analysis(
         req.model,
+        previous_response_id,
         tools_hash.as_ref(),
         reasoning_effort.as_deref().unwrap_or(""),
         core_params_hash.as_ref(),
@@ -534,6 +647,7 @@ fn extract_from_raw_request(req: RawRequest) -> PrefixAnalysis {
 #[allow(clippy::too_many_arguments)]
 fn finalize_prefix_analysis(
     model: Option<String>,
+    previous_response_id: Option<String>,
     tools_hash: Option<&[u8; 16]>,
     reasoning_effort: &str,
     core_params_hash: Option<&[u8; 16]>,
@@ -551,6 +665,7 @@ fn finalize_prefix_analysis(
     if total_bytes == 0 {
         return PrefixAnalysis {
             model,
+            previous_response_id,
             blocks: Vec::new(),
             anchors: Vec::new(),
             total_bytes: 0,
@@ -634,6 +749,7 @@ fn finalize_prefix_analysis(
 
     PrefixAnalysis {
         model,
+        previous_response_id,
         blocks,
         anchors,
         total_bytes,
@@ -1280,5 +1396,222 @@ impl PrefixIndex {
         let keep_mask = !(1u64 << backend_idx);
         let mut table = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         table.clear_mask_bits(keep_mask);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded O(1) LRU Response-ID Replica Pin Index (zero unsafe)
+// ---------------------------------------------------------------------------
+
+struct ResponsePinNode {
+    key: String,
+    backend_idx: usize,
+    active: bool,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+struct ResponsePinTable {
+    capacity: usize,
+    nodes: Vec<ResponsePinNode>,
+    index: HashMap<String, usize>,
+    free_list: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl ResponsePinTable {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            nodes: Vec::with_capacity(cap.min(1024)),
+            index: HashMap::new(),
+            free_list: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn get(&mut self, response_id: &str) -> Option<usize> {
+        let &idx = self.index.get(response_id)?;
+        let backend_idx = self.nodes[idx].backend_idx;
+        self.move_to_front(idx);
+        Some(backend_idx)
+    }
+
+    fn insert(&mut self, response_id: &str, backend_idx: usize) {
+        if let Some(&idx) = self.index.get(response_id) {
+            self.nodes[idx].backend_idx = backend_idx;
+            self.move_to_front(idx);
+            return;
+        }
+        let owned_key = response_id.to_owned();
+        let idx = if let Some(free_idx) = self.free_list.pop() {
+            let node = &mut self.nodes[free_idx];
+            node.key = owned_key.clone();
+            node.backend_idx = backend_idx;
+            node.active = true;
+            node.prev = None;
+            node.next = self.head;
+            free_idx
+        } else if self.nodes.len() < self.capacity {
+            let idx = self.nodes.len();
+            self.nodes.push(ResponsePinNode {
+                key: owned_key.clone(),
+                backend_idx,
+                active: true,
+                prev: None,
+                next: self.head,
+            });
+            idx
+        } else {
+            let evict_idx = self.tail.expect("non-empty LRU must have a tail");
+            let old_key = std::mem::take(&mut self.nodes[evict_idx].key);
+            self.index.remove(&old_key);
+            self.detach(evict_idx);
+            let node = &mut self.nodes[evict_idx];
+            node.key = owned_key.clone();
+            node.backend_idx = backend_idx;
+            node.active = true;
+            node.prev = None;
+            node.next = self.head;
+            evict_idx
+        };
+        if let Some(old_head) = self.head {
+            self.nodes[old_head].prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+        self.index.insert(owned_key, idx);
+    }
+
+    fn remove(&mut self, response_id: &str) -> bool {
+        let Some(idx) = self.index.remove(response_id) else {
+            return false;
+        };
+        self.detach(idx);
+        let node = &mut self.nodes[idx];
+        node.key.clear();
+        node.active = false;
+        self.free_list.push(idx);
+        true
+    }
+
+    fn clear_backend(&mut self, backend_idx: usize) {
+        for idx in 0..self.nodes.len() {
+            if !self.nodes[idx].active || self.nodes[idx].backend_idx != backend_idx {
+                continue;
+            }
+            let key = std::mem::take(&mut self.nodes[idx].key);
+            self.index.remove(&key);
+            self.detach(idx);
+            self.nodes[idx].active = false;
+            self.free_list.push(idx);
+        }
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = self.head;
+        if let Some(old_head) = self.head {
+            self.nodes[old_head].prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        match prev {
+            Some(p) => self.nodes[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].prev = prev,
+            None => self.tail = prev,
+        }
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = None;
+    }
+}
+
+/// Thread-safe bounded LRU mapping stateful `/v1/responses` IDs to owning backend indices.
+pub struct ResponsePinIndex {
+    inner: Mutex<ResponsePinTable>,
+}
+
+impl ResponsePinIndex {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(ResponsePinTable::new(max_entries)),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity
+    }
+
+    pub fn get(&self, response_id: &str) -> Option<usize> {
+        if !is_valid_response_id(response_id) {
+            return None;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(response_id)
+    }
+
+    pub fn insert(&self, response_id: &str, backend_idx: usize) {
+        if backend_idx >= MAX_BACKENDS || !is_valid_response_id(response_id) {
+            return;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(response_id, backend_idx);
+    }
+
+    pub fn remove(&self, response_id: &str) -> bool {
+        if !is_valid_response_id(response_id) {
+            return false;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(response_id)
+    }
+
+    pub fn clear_backend(&self, backend_idx: usize) {
+        if backend_idx >= MAX_BACKENDS {
+            return;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_backend(backend_idx);
     }
 }

@@ -1,5 +1,8 @@
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -85,6 +88,142 @@ impl TopTheme {
             )),
         }
     }
+}
+
+/// Persisted `iris top` user preferences (`top.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TopPrefs {
+    pub theme: Option<String>,
+}
+
+const MAX_TOP_PREFS_BYTES: u64 = 64 * 1024;
+static PREFS_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Resolve the default per-user `iris top` preferences file path using pure `std::env`:
+/// - Windows: `%APPDATA%\iris\top.json` (fallback `%USERPROFILE%\.config\iris\top.json`)
+/// - Unix/macOS: `$XDG_CONFIG_HOME/iris/top.json` (when absolute) or `$HOME/.config/iris/top.json`
+pub fn default_top_prefs_path() -> Option<PathBuf> {
+    resolve_top_prefs_path_from_env(
+        std::env::var_os("APPDATA"),
+        std::env::var_os("USERPROFILE"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// Pure env-injected helper for [`default_top_prefs_path`] (testable without mutating env vars).
+pub fn resolve_top_prefs_path_from_env(
+    appdata: Option<OsString>,
+    userprofile: Option<OsString>,
+    xdg_config_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let _ = (xdg_config_home, home);
+        if let Some(dir) = appdata.filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(dir).join("iris").join("top.json"));
+        }
+        if let Some(profile) = userprofile.filter(|v| !v.is_empty()) {
+            return Some(
+                PathBuf::from(profile)
+                    .join(".config")
+                    .join("iris")
+                    .join("top.json"),
+            );
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (appdata, userprofile);
+        if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
+            let pb = PathBuf::from(xdg);
+            if pb.is_absolute() {
+                return Some(pb.join("iris").join("top.json"));
+            }
+        }
+        if let Some(h) = home.filter(|v| !v.is_empty()) {
+            return Some(
+                PathBuf::from(h)
+                    .join(".config")
+                    .join("iris")
+                    .join("top.json"),
+            );
+        }
+        None
+    }
+}
+
+/// Load a previously saved `iris top` theme from the default per-user preferences path.
+/// Missing, unreadable, corrupt, or unknown entries gracefully return `None`.
+pub fn load_saved_theme() -> Option<TopTheme> {
+    let path = default_top_prefs_path()?;
+    load_saved_theme_from_path(&path)
+}
+
+/// Load a saved `iris top` theme from `path`, returning `None` on missing or invalid data.
+pub fn load_saved_theme_from_path(path: &Path) -> Option<TopTheme> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_TOP_PREFS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_TOP_PREFS_BYTES {
+        return None;
+    }
+    let prefs: TopPrefs = serde_json::from_slice(&bytes).ok()?;
+    let name = prefs.theme.as_deref()?;
+    TopTheme::parse_name(name).ok()
+}
+
+/// Atomically persist `theme` to `path` (creates parent directory if needed, uses exclusive
+/// temp-file creation `O_EXCL`, closes handle before rename/unlink for Windows compatibility,
+/// and cleans up temporary files on error).
+pub fn save_theme_to_path(path: &Path, theme: TopTheme) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create config dir '{}': {e}", parent.display()))?;
+
+    let prefs = TopPrefs {
+        theme: Some(theme.label().to_owned()),
+    };
+    let mut payload =
+        serde_json::to_vec_pretty(&prefs).map_err(|e| format!("failed to serialize prefs: {e}"))?;
+    payload.push(b'\n');
+
+    let seq = PREFS_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".top.json.{}.{seq}.tmp", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+
+    let mut tmp_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to create '{}': {e}", tmp_path.display()))?;
+    if let Err(e) = tmp_file.write_all(&payload) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to write '{}': {e}", tmp_path.display()));
+    }
+    drop(tmp_file);
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to save '{}': {e}", path.display()));
+    }
+    Ok(())
 }
 
 /// Configuration for `iris top`.
@@ -274,6 +413,8 @@ pub struct StatusSnapshot {
     pub total_backends: usize,
     pub prefix_lru_entries: usize,
     pub prefix_lru_capacity: usize,
+    pub response_pin_lru_entries: usize,
+    pub response_pin_lru_capacity: usize,
     pub total_inflight_requests: usize,
     pub total_inflight_prefill_tokens: u64,
     pub total_decode_tok_per_sec: Option<f64>,
@@ -281,6 +422,7 @@ pub struct StatusSnapshot {
     pub total_reused_tok_per_sec: Option<f64>,
     pub total_routed: u64,
     pub total_prefix_hits: u64,
+    pub total_response_pins: u64,
     pub prefix_hit_rate: f64,
     pub total_soft_pd_steers: u64,
     pub ttft: Option<TtftSummary>,
@@ -330,6 +472,7 @@ pub struct BackendStatus {
     pub restarts_total: u64,
     pub routed_total: u64,
     pub prefix_hits_total: u64,
+    pub response_pins_total: u64,
     pub soft_pd_steers_total: u64,
     pub least_loaded_total: u64,
     pub fallback_total: u64,
@@ -359,6 +502,7 @@ impl Default for BackendStatus {
             restarts_total: 0,
             routed_total: 0,
             prefix_hits_total: 0,
+            response_pins_total: 0,
             soft_pd_steers_total: 0,
             least_loaded_total: 0,
             fallback_total: 0,

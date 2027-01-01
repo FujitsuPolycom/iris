@@ -1095,3 +1095,113 @@ async fn interactive_backend_selection_and_live_drain_undrain_toggle() {
     let _ = shut_tx.send(());
     let _ = srv.await;
 }
+
+#[test]
+fn top_theme_prefs_path_roundtrip_atomic_overwrite_and_corrupt_fallback() {
+    use iris::tui::{
+        TopTheme, load_saved_theme_from_path, resolve_top_prefs_path_from_env, save_theme_to_path,
+    };
+    use std::ffi::OsString;
+
+    // Pure env path resolution on the current OS family.
+    #[cfg(windows)]
+    {
+        let p = resolve_top_prefs_path_from_env(
+            Some(OsString::from(r"C:\Users\demo\AppData\Roaming")),
+            Some(OsString::from(r"C:\Users\demo")),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            p,
+            std::path::PathBuf::from(r"C:\Users\demo\AppData\Roaming\iris\top.json")
+        );
+        let fallback = resolve_top_prefs_path_from_env(
+            Some(OsString::from("")),
+            Some(OsString::from(r"C:\Users\demo")),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback,
+            std::path::PathBuf::from(r"C:\Users\demo\.config\iris\top.json")
+        );
+        assert!(resolve_top_prefs_path_from_env(None, None, None, None).is_none());
+    }
+    #[cfg(not(windows))]
+    {
+        let p = resolve_top_prefs_path_from_env(
+            None,
+            None,
+            Some(OsString::from("/tmp/xdg-cfg")),
+            Some(OsString::from("/home/demo")),
+        )
+        .unwrap();
+        assert_eq!(p, std::path::PathBuf::from("/tmp/xdg-cfg/iris/top.json"));
+        // Relative XDG_CONFIG_HOME is ignored per XDG spec in favor of HOME.
+        let rel = resolve_top_prefs_path_from_env(
+            None,
+            None,
+            Some(OsString::from("relative/cfg")),
+            Some(OsString::from("/home/demo")),
+        )
+        .unwrap();
+        assert_eq!(
+            rel,
+            std::path::PathBuf::from("/home/demo/.config/iris/top.json")
+        );
+        assert!(resolve_top_prefs_path_from_env(None, None, None, None).is_none());
+    }
+
+    let dir = std::env::temp_dir().join(format!("iris-top-prefs-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prefs_file = dir.join("nested").join("top.json");
+
+    // Missing file returns None cleanly.
+    assert_eq!(load_saved_theme_from_path(&prefs_file), None);
+
+    // Save + load + atomic overwrite leaves zero stray `.tmp` files.
+    save_theme_to_path(&prefs_file, TopTheme::Nord).expect("initial save should succeed");
+    assert_eq!(
+        load_saved_theme_from_path(&prefs_file),
+        Some(TopTheme::Nord)
+    );
+    save_theme_to_path(&prefs_file, TopTheme::Amber).expect("atomic overwrite should succeed");
+    assert_eq!(
+        load_saved_theme_from_path(&prefs_file),
+        Some(TopTheme::Amber)
+    );
+
+    let leftover_tmp = std::fs::read_dir(prefs_file.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+    assert!(!leftover_tmp, "no leftover .tmp files should remain");
+
+    // Corrupt JSON, unknown theme, and oversized file all gracefully return None.
+    std::fs::write(&prefs_file, "{not valid json").unwrap();
+    assert_eq!(load_saved_theme_from_path(&prefs_file), None);
+
+    std::fs::write(&prefs_file, r#"{"theme":"ultraviolet"}"#).unwrap();
+    assert_eq!(load_saved_theme_from_path(&prefs_file), None);
+
+    std::fs::write(&prefs_file, vec![b' '; 70 * 1024]).unwrap();
+    assert_eq!(load_saved_theme_from_path(&prefs_file), None);
+
+    // Failure cleanup: attempting to save over a directory returns Err and leaves zero `.tmp` files.
+    let dir_target = dir.join("is-a-dir");
+    std::fs::create_dir_all(&dir_target).unwrap();
+    assert!(save_theme_to_path(&dir_target, TopTheme::Nord).is_err());
+    let stray_tmp = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+    assert!(
+        !stray_tmp,
+        "failed save_theme_to_path must clean up temp file"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

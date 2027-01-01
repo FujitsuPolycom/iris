@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::metrics::{AtomicTelemetry, HealthState, TelemetrySnapshot};
 use crate::prefix::{
-    MAX_BACKENDS, PrefixAnalysis, PrefixIndex, PrefixMatch, extract_request_model,
-    extract_request_prefix, extract_request_prefix_from_value,
+    DEFAULT_RESPONSE_PIN_LRU_ENTRIES, MAX_BACKENDS, PrefixAnalysis, PrefixIndex, PrefixMatch,
+    ResponsePinIndex, extract_request_model, extract_request_prefix,
+    extract_request_prefix_from_value,
 };
 
 /// Routing policy selected via `--policy`.
@@ -41,6 +42,7 @@ impl RoutingPolicy {
 #[serde(rename_all = "kebab-case")]
 pub enum RouteReason {
     PrefixHit,
+    ResponsePin,
     SoftPd,
     LeastLoaded,
     Fallback,
@@ -50,6 +52,7 @@ impl RouteReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PrefixHit => "prefix-hit",
+            Self::ResponsePin => "response-pin",
             Self::SoftPd => "soft-pd",
             Self::LeastLoaded => "least-loaded",
             Self::Fallback => "fallback",
@@ -640,6 +643,7 @@ pub struct BackendNode {
     pub inflight_prefill_tokens: AtomicU64,
     pub routed_total: AtomicU64,
     pub routed_prefix_hit: AtomicU64,
+    pub routed_response_pin: AtomicU64,
     pub routed_soft_pd: AtomicU64,
     pub routed_least_loaded: AtomicU64,
     pub routed_fallback: AtomicU64,
@@ -662,6 +666,7 @@ impl BackendNode {
             inflight_prefill_tokens: AtomicU64::new(0),
             routed_total: AtomicU64::new(0),
             routed_prefix_hit: AtomicU64::new(0),
+            routed_response_pin: AtomicU64::new(0),
             routed_soft_pd: AtomicU64::new(0),
             routed_least_loaded: AtomicU64::new(0),
             routed_fallback: AtomicU64::new(0),
@@ -728,6 +733,7 @@ impl BackendNode {
         self.routed_total.fetch_add(1, Ordering::Relaxed);
         match reason {
             RouteReason::PrefixHit => self.routed_prefix_hit.fetch_add(1, Ordering::Relaxed),
+            RouteReason::ResponsePin => self.routed_response_pin.fetch_add(1, Ordering::Relaxed),
             RouteReason::SoftPd => self.routed_soft_pd.fetch_add(1, Ordering::Relaxed),
             RouteReason::LeastLoaded => self.routed_least_loaded.fetch_add(1, Ordering::Relaxed),
             RouteReason::Fallback => self.routed_fallback.fetch_add(1, Ordering::Relaxed),
@@ -934,6 +940,7 @@ fn validate_aliases(aliases: &[ModelAlias]) -> Result<(), String> {
 pub struct Router {
     backends: Vec<Arc<BackendNode>>,
     prefix_index: PrefixIndex,
+    response_pins: ResponsePinIndex,
     config: RwLock<Arc<RouterConfig>>,
     unhealthy_threshold_live: Arc<AtomicU32>,
     rr_cursor: AtomicUsize,
@@ -969,10 +976,12 @@ impl Router {
         validate_aliases(&config.aliases)?;
 
         let prefix_index = PrefixIndex::new(config.prefix_lru_entries);
+        let response_pins = ResponsePinIndex::new(DEFAULT_RESPONSE_PIN_LRU_ENTRIES);
         let unhealthy_threshold_live = Arc::new(AtomicU32::new(config.unhealthy_threshold.max(1)));
         Ok(Arc::new(Self {
             backends,
             prefix_index,
+            response_pins,
             config: RwLock::new(Arc::new(config)),
             unhealthy_threshold_live,
             rr_cursor: AtomicUsize::new(0),
@@ -1001,6 +1010,22 @@ impl Router {
         &self.prefix_index
     }
 
+    pub fn response_pins(&self) -> &ResponsePinIndex {
+        &self.response_pins
+    }
+
+    /// Record ownership of a stateful `/v1/responses` ID on `backend_idx`.
+    pub fn record_response_pin(&self, response_id: &str, backend_idx: usize) {
+        if backend_idx < self.backends.len() {
+            self.response_pins.insert(response_id, backend_idx);
+        }
+    }
+
+    /// Remove a deleted `/v1/responses` ID from the pin table.
+    pub fn remove_response_pin(&self, response_id: &str) {
+        self.response_pins.remove(response_id);
+    }
+
     /// Count of routable healthy backends (`health == Healthy && !draining`).
     pub fn healthy_count(&self) -> usize {
         self.backends
@@ -1024,20 +1049,22 @@ impl Router {
         self.ttft.observe(elapsed);
     }
 
-    /// Clear stale warm-prefix entries when a backend process restart is detected
-    /// (`flare_uptime_seconds` drop or monotonic cache-counter reset).
+    /// Clear stale warm-prefix and stateful response-pin entries when a backend process
+    /// restart is detected (`flare_uptime_seconds` drop or monotonic cache-counter reset).
     pub fn on_backend_restarted(&self, backend_idx: usize) {
         if let Some(backend) = self.backends.get(backend_idx) {
             self.prefix_index.clear_backend(backend_idx);
+            self.response_pins.clear_backend(backend_idx);
             backend.prefix_clears_total.fetch_add(1, Ordering::Relaxed);
             eprintln!(
-                "iris detected restart on backend '{}'; cleared stale warm-prefix entries",
+                "iris detected restart on backend '{}'; cleared stale warm-prefix and response-pin entries",
                 backend.id
             );
         }
     }
 
-    /// Set or clear draining state for backend `id`, optionally clearing its warm prefix bits.
+    /// Set or clear draining state for backend `id`, optionally clearing its warm prefix bits
+    /// and stateful `/v1/responses` pins.
     pub fn set_backend_draining(
         &self,
         id: &str,
@@ -1050,6 +1077,7 @@ impl Router {
         backend.set_draining(draining);
         if clear_prefix {
             self.prefix_index.clear_backend(backend.index);
+            self.response_pins.clear_backend(backend.index);
             backend.prefix_clears_total.fetch_add(1, Ordering::Relaxed);
         }
         Ok(BackendDrainStatus {
@@ -1179,9 +1207,109 @@ impl Router {
         analysis: Option<PrefixAnalysis>,
         exclude_mask: u64,
     ) -> Option<RequestLease> {
+        self.acquire_inner(analysis, None, false, exclude_mask)
+    }
+
+    /// Select the replica owning stateful `/v1/responses/{id}` (allowing live draining owners
+    /// for read/cancel/delete operations) or fall back to normal scheduling if unpinned/unhealthy.
+    pub fn acquire_for_response_id(
+        self: &Arc<Self>,
+        response_id: &str,
+        exclude_mask: u64,
+    ) -> Option<RequestLease> {
+        self.acquire_inner(None, Some(response_id), true, exclude_mask)
+    }
+
+    fn acquire_inner(
+        self: &Arc<Self>,
+        analysis: Option<PrefixAnalysis>,
+        explicit_pin_id: Option<&str>,
+        allow_draining_pin: bool,
+        exclude_mask: u64,
+    ) -> Option<RequestLease> {
         let cfg = self.config();
         let num = self.backends.len();
         let requested_model = analysis.as_ref().and_then(|a| a.model.as_deref());
+
+        let matched_alias =
+            requested_model.and_then(|model| cfg.aliases.iter().find(|a| a.alias == model));
+        let backend_serves = |b: &BackendNode, model: &str| -> Option<bool> {
+            if let Some(alias) = matched_alias {
+                let cache = b.telemetry.models_cache();
+                if cache.model_ids.is_empty() {
+                    None
+                } else {
+                    Some(alias.matches_backend_models(&cache.model_ids))
+                }
+            } else {
+                b.telemetry.serves_model(model)
+            }
+        };
+
+        // Step 0: Stateful `/v1/responses` replica pinning (`previous_response_id` or `/v1/responses/{id}`).
+        let pin_id = explicit_pin_id.or_else(|| {
+            analysis
+                .as_ref()
+                .and_then(|a| a.previous_response_id.as_deref())
+        });
+        if let Some(pid) = pin_id
+            && let Some(pinned_idx) = self.response_pins.get(pid)
+            && pinned_idx < num
+            && (exclude_mask & (1u64 << pinned_idx)) == 0
+        {
+            let b = &self.backends[pinned_idx];
+            let health = b.telemetry.health();
+            let health_ok = if allow_draining_pin {
+                matches!(health, HealthState::Healthy | HealthState::Sleeping)
+            } else if b.is_draining() {
+                false
+            } else {
+                health == HealthState::Healthy
+                    || (health == HealthState::Sleeping
+                        && !self.backends.iter().enumerate().any(|(i, other)| {
+                            (exclude_mask & (1u64 << i)) == 0
+                                && !other.is_draining()
+                                && other.telemetry.health() == HealthState::Healthy
+                        }))
+            };
+            let model_ok = match requested_model {
+                Some(model) if backend_serves(b, model) == Some(false) => !self
+                    .backends
+                    .iter()
+                    .any(|other| backend_serves(other, model) == Some(true)),
+                _ => true,
+            };
+            if health_ok && model_ok {
+                let prefill_tokens = match analysis.as_ref() {
+                    Some(a) if a.has_prefix() => {
+                        let matches = self.prefix_index.match_backends(a, num);
+                        matches[pinned_idx].estimated_uncached_tokens
+                    }
+                    Some(a) => a.estimated_tokens,
+                    None => 0,
+                };
+                b.inflight_requests.fetch_add(1, Ordering::AcqRel);
+                b.telemetry.record_router_dispatch();
+                if prefill_tokens > 0 {
+                    b.inflight_prefill_tokens
+                        .fetch_add(prefill_tokens, Ordering::AcqRel);
+                }
+                b.record_reason(RouteReason::ResponsePin);
+                if exclude_mask != 0 {
+                    b.failovers_total.fetch_add(1, Ordering::Relaxed);
+                }
+                return Some(RequestLease {
+                    router: Arc::clone(self),
+                    backend_idx: pinned_idx,
+                    reason: RouteReason::ResponsePin,
+                    prefill_tokens,
+                    prefill_released: AtomicBool::new(false),
+                    completed: AtomicBool::new(false),
+                    dispatched_at: Instant::now(),
+                    prefix_analysis: analysis,
+                });
+            }
+        }
 
         // Step 1: Filter excluded, draining, and unhealthy backends; keep sleeping only as fallback.
         let mut healthy_idxs: Vec<usize> = Vec::with_capacity(num);
@@ -1207,24 +1335,10 @@ impl Router {
 
         // Step 2: Optional model-capability filtering when backends advertise models.
         if let Some(model) = requested_model {
-            let matched_alias = cfg.aliases.iter().find(|a| a.alias == model);
-            let backend_serves = |b: &BackendNode| -> Option<bool> {
-                if let Some(alias) = matched_alias {
-                    let cache = b.telemetry.models_cache();
-                    if cache.model_ids.is_empty() {
-                        None
-                    } else {
-                        Some(alias.matches_backend_models(&cache.model_ids))
-                    }
-                } else {
-                    b.telemetry.serves_model(model)
-                }
-            };
-
             let capable: Vec<usize> = eligible
                 .iter()
                 .copied()
-                .filter(|&i| backend_serves(&self.backends[i]) == Some(true))
+                .filter(|&i| backend_serves(&self.backends[i], model) == Some(true))
                 .collect();
             if !capable.is_empty() {
                 eligible = capable;
@@ -1232,10 +1346,10 @@ impl Router {
                 let any_known_serves = self
                     .backends
                     .iter()
-                    .any(|b| backend_serves(b) == Some(true));
+                    .any(|b| backend_serves(b, model) == Some(true));
                 let all_eligible_know_models = eligible
                     .iter()
-                    .all(|&i| backend_serves(&self.backends[i]).is_some());
+                    .all(|&i| backend_serves(&self.backends[i], model).is_some());
                 if any_known_serves && all_eligible_know_models {
                     return None;
                 }
@@ -1518,6 +1632,7 @@ impl Router {
         let mut total_inflight_prefill_tokens = 0u64;
         let mut total_routed = 0u64;
         let mut total_prefix_hits = 0u64;
+        let mut total_response_pins = 0u64;
         let mut total_soft_pd_steers = 0u64;
         let mut healthy_backends = 0usize;
         let mut draining_backends = 0usize;
@@ -1533,6 +1648,7 @@ impl Router {
             let prefill = b.inflight_prefill_tokens();
             let routed = b.routed_total.load(Ordering::Relaxed);
             let prefix_hits = b.routed_prefix_hit.load(Ordering::Relaxed);
+            let response_pins = b.routed_response_pin.load(Ordering::Relaxed);
             let soft_pd = b.routed_soft_pd.load(Ordering::Relaxed);
             let draining = b.is_draining();
             let decode_tps = round_tenths(snap.decode_tok_per_sec);
@@ -1549,6 +1665,7 @@ impl Router {
             total_inflight_prefill_tokens += prefill;
             total_routed += routed;
             total_prefix_hits += prefix_hits;
+            total_response_pins += response_pins;
             total_soft_pd_steers += soft_pd;
             total_decode_tok_per_sec += decode_tps;
             total_prefill_tok_per_sec += prefill_tps;
@@ -1571,6 +1688,7 @@ impl Router {
                 "prefix_clears_total": b.prefix_clears_total.load(Ordering::Relaxed),
                 "routed_total": routed,
                 "prefix_hits_total": prefix_hits,
+                "response_pins_total": response_pins,
                 "soft_pd_steers_total": soft_pd,
                 "least_loaded_total": b.routed_least_loaded.load(Ordering::Relaxed),
                 "fallback_total": b.routed_fallback.load(Ordering::Relaxed),
@@ -1602,6 +1720,8 @@ impl Router {
             "total_backends": self.backends.len(),
             "prefix_lru_entries": self.prefix_index.len(),
             "prefix_lru_capacity": self.prefix_index.capacity(),
+            "response_pin_lru_entries": self.response_pins.len(),
+            "response_pin_lru_capacity": self.response_pins.capacity(),
             "total_inflight_requests": total_inflight_requests,
             "total_inflight_prefill_tokens": total_inflight_prefill_tokens,
             "total_decode_tok_per_sec": round_tenths(total_decode_tok_per_sec),
@@ -1609,6 +1729,7 @@ impl Router {
             "total_reused_tok_per_sec": round_tenths(total_reused_tok_per_sec),
             "total_routed": total_routed,
             "total_prefix_hits": total_prefix_hits,
+            "total_response_pins": total_response_pins,
             "prefix_hit_rate": prefix_hit_rate,
             "total_soft_pd_steers": total_soft_pd_steers,
             "ttft": ttft,
@@ -1629,6 +1750,11 @@ impl Router {
                 out,
                 "iris_requests_total{{backend=\"{id}\",reason=\"prefix-hit\"}} {}",
                 b.routed_prefix_hit.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "iris_requests_total{{backend=\"{id}\",reason=\"response-pin\"}} {}",
+                b.routed_response_pin.load(Ordering::Relaxed)
             );
             let _ = writeln!(
                 out,
@@ -1657,6 +1783,19 @@ impl Router {
                 out,
                 "iris_prefix_hits_total{{backend=\"{id}\"}} {}",
                 b.routed_prefix_hit.load(Ordering::Relaxed)
+            );
+        }
+
+        out.push_str(
+            "# HELP iris_response_pins_total Total stateful /v1/responses pinned requests routed per backend.\n",
+        );
+        out.push_str("# TYPE iris_response_pins_total counter\n");
+        for b in &self.backends {
+            let id = escape_prom_label(&b.id);
+            let _ = writeln!(
+                out,
+                "iris_response_pins_total{{backend=\"{id}\"}} {}",
+                b.routed_response_pin.load(Ordering::Relaxed)
             );
         }
 
@@ -1726,6 +1865,16 @@ impl Router {
         );
         out.push_str("# TYPE iris_prefix_lru_entries gauge\n");
         let _ = writeln!(out, "iris_prefix_lru_entries {}", self.prefix_index.len());
+
+        out.push_str(
+            "# HELP iris_response_pin_lru_entries Active entries in the /v1/responses replica pin LRU index.\n",
+        );
+        out.push_str("# TYPE iris_response_pin_lru_entries gauge\n");
+        let _ = writeln!(
+            out,
+            "iris_response_pin_lru_entries {}",
+            self.response_pins.len()
+        );
 
         out.push_str("# HELP iris_ttft_seconds Time to first upstream response byte in seconds.\n");
         out.push_str("# TYPE iris_ttft_seconds histogram\n");

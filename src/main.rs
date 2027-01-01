@@ -123,8 +123,8 @@ struct TopArgs {
     #[arg(long, default_value_t = false)]
     once: bool,
 
-    /// Color theme (`slate` toned-down default, `nord`, `amber`, `mono`, `prism`; cycle live with `t`).
-    /// Falls back to `IRIS_THEME` env var when omitted.
+    /// Color theme (`slate` toned-down default, `nord`, `amber`, `mono`, `prism`; cycle & save with `t`).
+    /// Precedence: `--theme` > `IRIS_THEME` > saved `top.json` > `slate`.
     #[arg(long, value_enum, ignore_case = true)]
     theme: Option<iris::tui::TopTheme>,
 
@@ -137,13 +137,23 @@ struct TopArgs {
 fn resolve_top_theme(
     cli_theme: Option<iris::tui::TopTheme>,
 ) -> Result<iris::tui::TopTheme, String> {
-    resolve_top_theme_with_env(cli_theme, std::env::var("IRIS_THEME"))
+    let env_theme = std::env::var("IRIS_THEME");
+    let saved_theme = if cli_theme.is_none()
+        && (matches!(env_theme.as_deref(), Err(std::env::VarError::NotPresent))
+            || matches!(env_theme.as_deref(), Ok(s) if s.trim().is_empty()))
+    {
+        iris::tui::load_saved_theme()
+    } else {
+        None
+    };
+    resolve_top_theme_with_sources(cli_theme, env_theme, saved_theme)
 }
 
 #[cfg(feature = "tui")]
-fn resolve_top_theme_with_env(
+fn resolve_top_theme_with_sources(
     cli_theme: Option<iris::tui::TopTheme>,
     env_theme: Result<String, std::env::VarError>,
+    saved_theme: Option<iris::tui::TopTheme>,
 ) -> Result<iris::tui::TopTheme, String> {
     if let Some(t) = cli_theme {
         return Ok(t);
@@ -151,17 +161,16 @@ fn resolve_top_theme_with_env(
     match env_theme {
         Ok(raw) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                Ok(iris::tui::TopTheme::default())
-            } else {
-                iris::tui::TopTheme::parse_name(trimmed)
+            if !trimmed.is_empty() {
+                return iris::tui::TopTheme::parse_name(trimmed);
             }
         }
-        Err(std::env::VarError::NotPresent) => Ok(iris::tui::TopTheme::default()),
+        Err(std::env::VarError::NotPresent) => {}
         Err(std::env::VarError::NotUnicode(_)) => {
-            Err("IRIS_THEME environment variable is not valid UTF-8".to_owned())
+            return Err("IRIS_THEME environment variable is not valid UTF-8".to_owned());
         }
     }
+    Ok(saved_theme.unwrap_or_default())
 }
 
 fn resolve_admin_token(
@@ -651,36 +660,62 @@ mod tests {
             }
         }
 
-        // `resolve_top_theme_with_env` precedence, fallback, case-insensitivity, and UTF-8 errors.
+        // `resolve_top_theme_with_sources` precedence: CLI > IRIS_THEME > saved prefs > Slate.
         assert_eq!(
-            resolve_top_theme_with_env(
+            resolve_top_theme_with_sources(
                 Some(iris::tui::TopTheme::Amber),
                 Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
                     "bad"
                 ))),
+                Some(iris::tui::TopTheme::Nord),
             )
             .unwrap(),
             iris::tui::TopTheme::Amber
         );
         assert_eq!(
-            resolve_top_theme_with_env(None, Err(std::env::VarError::NotPresent)).unwrap(),
-            iris::tui::TopTheme::Slate
-        );
-        assert_eq!(
-            resolve_top_theme_with_env(None, Ok("   ".to_owned())).unwrap(),
-            iris::tui::TopTheme::Slate
-        );
-        assert_eq!(
-            resolve_top_theme_with_env(None, Ok("  Nord ".to_owned())).unwrap(),
+            resolve_top_theme_with_sources(
+                None,
+                Err(std::env::VarError::NotPresent),
+                Some(iris::tui::TopTheme::Nord),
+            )
+            .unwrap(),
             iris::tui::TopTheme::Nord
         );
-        assert!(resolve_top_theme_with_env(None, Ok("neon".to_owned())).is_err());
+        assert_eq!(
+            resolve_top_theme_with_sources(
+                None,
+                Ok("   ".to_owned()),
+                Some(iris::tui::TopTheme::Mono),
+            )
+            .unwrap(),
+            iris::tui::TopTheme::Mono
+        );
+        assert_eq!(
+            resolve_top_theme_with_sources(None, Err(std::env::VarError::NotPresent), None)
+                .unwrap(),
+            iris::tui::TopTheme::Slate
+        );
+        assert_eq!(
+            resolve_top_theme_with_sources(None, Ok("   ".to_owned()), None).unwrap(),
+            iris::tui::TopTheme::Slate
+        );
+        assert_eq!(
+            resolve_top_theme_with_sources(
+                None,
+                Ok("  Nord ".to_owned()),
+                Some(iris::tui::TopTheme::Amber),
+            )
+            .unwrap(),
+            iris::tui::TopTheme::Nord
+        );
+        assert!(resolve_top_theme_with_sources(None, Ok("neon".to_owned()), None).is_err());
         assert!(
-            resolve_top_theme_with_env(
+            resolve_top_theme_with_sources(
                 None,
                 Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
                     "bad"
                 ))),
+                Some(iris::tui::TopTheme::Nord),
             )
             .unwrap_err()
             .contains("not valid UTF-8")

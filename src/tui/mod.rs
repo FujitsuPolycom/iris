@@ -5,6 +5,7 @@ pub use model::*;
 pub use render::*;
 
 use std::io::{self, Write as _};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossterm::cursor::{Hide, Show};
@@ -164,6 +165,11 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
         )));
     type ActionTaskResult = (usize, String, bool, Result<BackendToggleResult, String>);
     let mut inflight_action: Option<tokio::task::JoinHandle<ActionTaskResult>> = None;
+    let prefs_path = default_top_prefs_path();
+    let theme_save_lock = Arc::new(Mutex::new(()));
+    let mut pending_theme_save: Option<TopTheme> = None;
+    let mut inflight_theme_save: Option<tokio::task::JoinHandle<(TopTheme, Result<(), String>)>> =
+        None;
     let mut next_poll_at = tokio::time::Instant::now() + Duration::from_millis(app.interval_ms);
 
     let ctrl_c = tokio::signal::ctrl_c();
@@ -193,6 +199,33 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 next_poll_at = tokio::time::Instant::now() + Duration::from_millis(app.interval_ms);
+            }
+            res = async {
+                match inflight_theme_save.as_mut() {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                inflight_theme_save = None;
+                if let Ok((saved_theme, Err(err))) = res {
+                    app.set_notice(
+                        NoticeKind::Warning,
+                        format!(
+                            "⚠ Theme '{}' active (could not save prefs: {err})",
+                            saved_theme.label()
+                        ),
+                        Some(Duration::from_secs(5)),
+                    );
+                }
+                if let (Some(next_theme), Some(path)) =
+                    (pending_theme_save.take(), prefs_path.clone())
+                {
+                    let lock = Arc::clone(&theme_save_lock);
+                    inflight_theme_save = Some(tokio::task::spawn_blocking(move || {
+                        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        (next_theme, save_theme_to_path(&path, next_theme))
+                    }));
+                }
             }
             res = async {
                 match inflight_action.as_mut() {
@@ -241,6 +274,7 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
                         Event::Key(key) => {
                             let prev_interval = app.interval_ms;
                             let was_paused = app.paused;
+                            let prev_theme = app.theme;
                             match app.handle_key_action(key) {
                                 TopAction::Quit => {
                                     should_quit = true;
@@ -286,6 +320,20 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 TopAction::None => {}
                             }
+                            if app.theme != prev_theme
+                                && let Some(path) = prefs_path.clone()
+                            {
+                                let next_theme = app.theme;
+                                if inflight_theme_save.is_none() {
+                                    let lock = Arc::clone(&theme_save_lock);
+                                    inflight_theme_save = Some(tokio::task::spawn_blocking(move || {
+                                        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                        (next_theme, save_theme_to_path(&path, next_theme))
+                                    }));
+                                } else {
+                                    pending_theme_save = Some(next_theme);
+                                }
+                            }
                             if app.interval_ms != prev_interval || (was_paused && !app.paused) {
                                 next_poll_at = tokio::time::Instant::now()
                                     + Duration::from_millis(app.interval_ms.min(50));
@@ -307,6 +355,22 @@ pub async fn run_top(cfg: TopConfig) -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(handle) = inflight_action {
         handle.abort();
+    }
+    let inflight_finished = match inflight_theme_save {
+        Some(handle) => tokio::time::timeout(Duration::from_millis(250), handle)
+            .await
+            .is_ok(),
+        None => true,
+    };
+    if inflight_finished
+        && let (Some(final_theme), Some(path)) = (pending_theme_save.take(), prefs_path)
+    {
+        let lock = Arc::clone(&theme_save_lock);
+        let flush = tokio::task::spawn_blocking(move || {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            save_theme_to_path(&path, final_theme)
+        });
+        let _ = tokio::time::timeout(Duration::from_millis(250), flush).await;
     }
     Ok(())
 }

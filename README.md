@@ -7,8 +7,8 @@ A lean, pure-Rust, HyperFlare-native prefix-aware and Soft-PD (Prefill-Decode is
 ## Features
 
 - **Prefix-Sticky + Soft-PD scheduling:** Chained 256-byte BLAKE3 prefix blocks + multi-turn anchors (zero-copy base64 image hashing, single-pass JSON), TTFT prefill release, weighted heterogeneous tiers (`weight=W`), `--shared-selene` spillover, and Selene intake backpressure avoidance.
-- **Auto restart recovery & adaptive KV feedback:** Detects upstream `flare` restarts (`flare_uptime_seconds` or monotonic counter drops), auto-clears only that backend's prefix LRU entries and refreshes `/v1/models`, and dials down prefix stickiness (`0.35×`) under KV eviction thrash (`>90%` KV).
-- **Zero-copy HTTP/1.1 + SSE & correlation:** Automatic pre-response failover, merged `/v1/models` (summed `flare.max_concurrency`), graceful `SIGTERM` stream draining (`--shutdown-timeout-ms`), end-to-end `x-request-id` tracing, and `x-iris-backend` / `x-iris-reason` headers.
+- **Auto restart recovery & adaptive KV feedback:** Detects upstream `flare` restarts (`flare_uptime_seconds` or monotonic counter drops), auto-clears only that backend's prefix LRU and `/v1/responses` pins and refreshes `/v1/models`, and dials down prefix stickiness (`0.35×`) under KV eviction thrash (`>90%` KV).
+- **Zero-copy HTTP/1.1 + SSE, stateful `/v1/responses` & browser compat:** Automatic pre-response failover, merged `/v1/models` (summed `flare.max_concurrency`), bounded LRU replica pinning for `/v1/responses` (`previous_response_id` + `GET`/`DELETE`/`cancel`/`input_items`), strips browser `Origin` / `Sec-Fetch-*` headers for Helios `v0.7.10+`, graceful `SIGTERM` stream draining (`--shutdown-timeout-ms`), end-to-end `x-request-id` tracing, and `x-iris-backend` / `x-iris-reason` headers.
 - **Model aliases & live ops:** Single, multi-target (`|`), and wildcard (`*`) aliases with default `core_parameters`; opt-in fail-closed admin drain/undrain (`--admin-listen` / `--admin-token-file` / `IRIS_ADMIN_TOKEN`); declarative `--config iris.json` with atomic `SIGHUP` / `POST /admin/reload`.
 - **Full Flare `/metrics` aggregation & `iris top`:** Aggregated Prometheus & JSON (`?format=json`) metrics plus an interactive multi-cluster TUI with 1-key node drain/undrain and selectable themes.
 
@@ -18,7 +18,7 @@ Download verified prebuilt binaries (`x86_64` & `aarch64` Linux full/headless bu
 
 ```bash
 ARCH=$(uname -m)
-curl -fsSL "https://github.com/FujitsuPolycom/iris/releases/download/v0.7.0/iris-v0.7.0-${ARCH}-unknown-linux-gnu.tar.gz" \
+curl -fsSL "https://github.com/FujitsuPolycom/iris/releases/download/v0.8.0/iris-v0.8.0-${ARCH}-unknown-linux-gnu.tar.gz" \
   | tar -xz -C /tmp iris
 sudo install -m 0755 /tmp/iris /usr/local/bin/iris && rm -f /tmp/iris
 ```
@@ -93,7 +93,7 @@ iris top http://192.0.2.10:8055 --once --no-color
 
 | Flag / Key | Behavior |
 | --- | --- |
-| `--theme <NAME>` / `t` | Cycle color theme: `slate` *(default)*, `nord`, `amber`, `mono`, `prism` (`IRIS_THEME` env fallback) |
+| `--theme <NAME>` / `t` | Cycle & persist color theme: `slate` *(default)*, `nord`, `amber`, `mono`, `prism` (`--theme` > `IRIS_THEME` > saved `top.json`) |
 | `--admin-token-file` | Bearer token file for `d`/`D` (`IRIS_ADMIN_TOKEN` > flag > `IRIS_ADMIN_TOKEN_FILE`) |
 | `--interval-ms` / `--once` / `--no-color` | Poll rate (`100..=10000` ms, default `250`), single-frame stdout dump, monochrome |
 | `↑`/`↓` · `j`/`k` · `d` · `D` | Select backend (`▸`) · toggle OFF (`drain`) / ON (`undrain`) · drain + clear prefix LRU |

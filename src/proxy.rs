@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::header::{
-    ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue,
-    WWW_AUTHENTICATE,
+    ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST,
+    HeaderName, HeaderValue, WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
@@ -35,6 +35,7 @@ use crate::metrics::{
     aggregate_prometheus_metrics_with_healthy_count, fetch_backend_text,
     poll_backend_once_with_router, spawn_scrapers_for_router,
 };
+use crate::prefix::is_valid_response_id;
 use crate::router::{
     ProxyBodyPrep, ReloadSummary, RequestLease, Router, prepare_proxy_request,
     rewrite_json_model_in_place,
@@ -237,11 +238,451 @@ impl ProxyState {
     }
 }
 
+/// Bounded per-line / JSON prefix buffer size for zero-copy `/v1/responses` ID sniffing.
+const MAX_RESPONSE_SNIFF_BYTES: usize = 16 * 1024;
+/// Total bytes scanned across SSE keepalive/event lines before abandoning sniffing.
+const MAX_RESPONSE_SSE_SCAN_BYTES: usize = 64 * 1024;
+
+#[derive(serde::Deserialize)]
+struct ResponseIdOnly {
+    id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ResponseSseEnvelope {
+    id: Option<String>,
+    object: Option<String>,
+    response: Option<ResponseIdOnly>,
+}
+
+/// Incremental, bounded zero-copy sniffer extracting `/v1/responses` IDs from upstream
+/// JSON or SSE (`response.created` / `response.completed`) streams without adding TTFT latency.
+struct ResponseIdSniffer {
+    router: Arc<Router>,
+    backend_idx: usize,
+    is_sse: bool,
+    buf: Vec<u8>,
+    oversized_line: bool,
+    total_scanned: usize,
+    done: bool,
+}
+
+impl ResponseIdSniffer {
+    fn new(router: Arc<Router>, backend_idx: usize, is_sse: bool) -> Self {
+        Self {
+            router,
+            backend_idx,
+            is_sse,
+            buf: Vec::new(),
+            oversized_line: false,
+            total_scanned: 0,
+            done: false,
+        }
+    }
+
+    fn complete_with_id(&mut self, id: &str) -> bool {
+        let trimmed = id.trim();
+        if is_valid_response_id(trimmed) {
+            self.router.record_response_pin(trimmed, self.backend_idx);
+            self.finish_and_release();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_and_release(&mut self) {
+        self.done = true;
+        self.oversized_line = false;
+        self.buf.clear();
+        self.buf.shrink_to_fit();
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        if self.done || chunk.is_empty() {
+            return;
+        }
+        if self.is_sse {
+            self.feed_sse(chunk);
+        } else {
+            self.feed_json(chunk);
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.done || self.buf.is_empty() {
+            return;
+        }
+        if self.is_sse {
+            if let Some(id) = extract_response_id_from_sse_line(&self.buf) {
+                let _ = self.complete_with_id(&id);
+            }
+        } else if let Some(id) = extract_top_level_json_string_field(&self.buf, "id") {
+            let _ = self.complete_with_id(&id);
+        }
+        self.finish_and_release();
+    }
+
+    fn feed_json(&mut self, chunk: &[u8]) {
+        let rem = MAX_RESPONSE_SNIFF_BYTES.saturating_sub(self.buf.len());
+        if rem > 0 {
+            self.buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+        }
+        if let Some(id) = extract_top_level_json_string_field(&self.buf, "id") {
+            let _ = self.complete_with_id(&id);
+            self.finish_and_release();
+            return;
+        }
+        if self.buf.len() >= MAX_RESPONSE_SNIFF_BYTES {
+            self.finish_and_release();
+        }
+    }
+
+    fn feed_sse(&mut self, chunk: &[u8]) {
+        let rem_scan = MAX_RESPONSE_SSE_SCAN_BYTES.saturating_sub(self.total_scanned);
+        if rem_scan == 0 {
+            if !self.buf.is_empty()
+                && let Some(id) = extract_response_id_from_sse_line(&self.buf)
+            {
+                let _ = self.complete_with_id(&id);
+            }
+            self.finish_and_release();
+            return;
+        }
+        let slice = &chunk[..chunk.len().min(rem_scan)];
+        self.total_scanned = self.total_scanned.saturating_add(slice.len());
+
+        let mut pos = 0;
+        while pos < slice.len() {
+            if let Some(rel_nl) = slice[pos..].iter().position(|&b| b == b'\n') {
+                let end = pos + rel_nl;
+                let seg = &slice[pos..end];
+                if self.oversized_line {
+                    self.oversized_line = false;
+                    self.buf.clear();
+                } else if self.buf.is_empty() {
+                    if let Some(id) = extract_response_id_from_sse_line(seg)
+                        && self.complete_with_id(&id)
+                    {
+                        return;
+                    }
+                } else {
+                    let rem_line = MAX_RESPONSE_SNIFF_BYTES.saturating_sub(self.buf.len());
+                    if rem_line > 0 {
+                        self.buf.extend_from_slice(&seg[..seg.len().min(rem_line)]);
+                    }
+                    let found = extract_response_id_from_sse_line(&self.buf);
+                    self.buf.clear();
+                    if let Some(id) = found
+                        && self.complete_with_id(&id)
+                    {
+                        return;
+                    }
+                }
+                pos = end + 1;
+            } else {
+                if !self.oversized_line {
+                    let rem_line = MAX_RESPONSE_SNIFF_BYTES.saturating_sub(self.buf.len());
+                    if rem_line > 0 {
+                        let tail = &slice[pos..];
+                        self.buf
+                            .extend_from_slice(&tail[..tail.len().min(rem_line)]);
+                    }
+                    // Inspect buffered prefix as soon as a partial `data:` line hits 16 KiB
+                    // so `>16 KiB` chunk-split `response.created` events still pin cleanly.
+                    if self.buf.len() >= MAX_RESPONSE_SNIFF_BYTES {
+                        if let Some(id) = extract_response_id_from_sse_line(&self.buf)
+                            && self.complete_with_id(&id)
+                        {
+                            return;
+                        }
+                        self.oversized_line = true;
+                        self.buf.clear();
+                    }
+                }
+                break;
+            }
+        }
+        if self.total_scanned >= MAX_RESPONSE_SSE_SCAN_BYTES {
+            if !self.buf.is_empty()
+                && let Some(id) = extract_response_id_from_sse_line(&self.buf)
+            {
+                let _ = self.complete_with_id(&id);
+            }
+            self.finish_and_release();
+        }
+    }
+}
+
+/// Extract a `/v1/responses` ID directly from raw SSE line bytes (`data: {...}`), tolerating
+/// truncated `>16 KiB` lines and split trailing multi-byte UTF-8 sequences.
+fn extract_response_id_from_sse_line(raw: &[u8]) -> Option<String> {
+    let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+    let rest = trimmed.strip_prefix(b"data:")?;
+    let start = rest.iter().position(|b| !b.is_ascii_whitespace())?;
+    let end = rest.iter().rposition(|b| !b.is_ascii_whitespace())?;
+    let payload = &rest[start..=end];
+    if payload.is_empty() || payload == b"[DONE]" {
+        return None;
+    }
+    if let Ok(env) = serde_json::from_slice::<ResponseSseEnvelope>(payload) {
+        if let Some(id) = env.response.and_then(|r| r.id) {
+            return Some(id);
+        }
+        if env.object.as_deref() == Some("response")
+            && let Some(id) = env.id
+        {
+            return Some(id);
+        }
+        return None;
+    }
+    // Truncated/oversized SSE JSON prefix fallback (operates on raw bytes; ignores trailing split UTF-8).
+    if let Some(resp_obj) = extract_top_level_json_object_field_slice(payload, "response")
+        && let Some(id) = extract_top_level_json_string_field(resp_obj, "id")
+    {
+        return Some(id);
+    }
+    if extract_top_level_json_string_field(payload, "object").as_deref() == Some("response") {
+        return extract_top_level_json_string_field(payload, "id");
+    }
+    None
+}
+
+/// Locate a top-level JSON object field value (`"response": { ...`) in `data`, returning
+/// the slice starting at `{` (works even when the enclosing JSON line is truncated).
+fn extract_top_level_json_object_field_slice<'a>(
+    data: &'a [u8],
+    target_key: &str,
+) -> Option<&'a [u8]> {
+    let mut i = 0usize;
+    while i < data.len() && data[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if data.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+
+    let mut depth = 1usize;
+    let mut expecting_key = true;
+
+    while i < data.len() {
+        let b = data[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if depth == 1 && expecting_key {
+            if b == b'}' || b != b'"' {
+                return None;
+            }
+            let (key, next_i) = parse_json_string_at(data, i)?;
+            i = next_i;
+            while i < data.len() && data[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if data.get(i) != Some(&b':') {
+                return None;
+            }
+            i += 1;
+            while i < data.len() && data[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= data.len() {
+                return None;
+            }
+            if key == target_key && data[i] == b'{' {
+                return Some(&data[i..]);
+            }
+            expecting_key = false;
+            continue;
+        }
+        match b {
+            b'"' => {
+                let mut j = i + 1;
+                let mut escaped = false;
+                while j < data.len() {
+                    let cb = data[j];
+                    if escaped {
+                        escaped = false;
+                    } else if cb == b'\\' {
+                        escaped = true;
+                    } else if cb == b'"' {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j >= data.len() {
+                    return None;
+                }
+                i = j + 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return None;
+                }
+                i += 1;
+            }
+            b',' if depth == 1 => {
+                expecting_key = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Parse a JSON string token starting at `data[start] == b'"'`, returning `(decoded, next_pos)`.
+fn parse_json_string_at(data: &[u8], start: usize) -> Option<(String, usize)> {
+    if data.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < data.len() {
+        let b = data[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            let literal = std::str::from_utf8(&data[start..=i]).ok()?;
+            let decoded = serde_json::from_str::<String>(literal).ok()?;
+            return Some((decoded, i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Incremental, depth-aware extractor for a top-level JSON string field (`"id": "..."`)
+/// that works on partial streaming prefixes without confusing nested object `"id"` fields.
+fn extract_top_level_json_string_field(data: &[u8], target_key: &str) -> Option<String> {
+    let mut i = 0usize;
+    while i < data.len() && data[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if data.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+
+    let mut depth = 1usize;
+    let mut expecting_key = true;
+
+    while i < data.len() {
+        let b = data[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        if depth == 1 && expecting_key {
+            if b == b'}' {
+                return None;
+            }
+            if b != b'"' {
+                return None;
+            }
+            let (key, next_i) = parse_json_string_at(data, i)?;
+            i = next_i;
+            while i < data.len() && data[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if data.get(i) != Some(&b':') {
+                return None;
+            }
+            i += 1;
+            while i < data.len() && data[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= data.len() {
+                return None;
+            }
+            if key == target_key && data[i] == b'"' {
+                let (val, _) = parse_json_string_at(data, i)?;
+                return Some(val);
+            }
+            expecting_key = false;
+            continue;
+        }
+
+        match b {
+            b'"' => {
+                let mut j = i + 1;
+                let mut escaped = false;
+                while j < data.len() {
+                    let cb = data[j];
+                    if escaped {
+                        escaped = false;
+                    } else if cb == b'\\' {
+                        escaped = true;
+                    } else if cb == b'"' {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j >= data.len() {
+                    return None;
+                }
+                i = j + 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return None;
+                }
+                i += 1;
+            }
+            b',' if depth == 1 => {
+                expecting_key = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Extract `{id}` from `/v1/responses/{id}`, `/v1/responses/{id}/cancel`, or
+/// `/v1/responses/{id}/input_items`. Returns `(response_id, is_exact_item_path)`.
+fn parse_response_item_path(path: &str) -> Option<(&str, bool)> {
+    let rest = path.strip_prefix("/v1/responses/")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let (id, exact) = match rest.split_once('/') {
+        None => (rest, true),
+        Some((id, "cancel" | "input_items")) => (id, false),
+        Some(_) => return None,
+    };
+    if is_valid_response_id(id) {
+        Some((id, exact))
+    } else {
+        None
+    }
+}
+
 /// Zero-copy streaming body wrapper that releases `inflight_prefill_tokens` on the
 /// very first non-empty upstream frame (TTFT) and releases the RAII slot guard on EOF or drop.
 pub struct TrackedBody {
     inner: Incoming,
     lease: Option<RequestLease>,
+    sniffer: Option<Box<ResponseIdSniffer>>,
 }
 
 impl Body for TrackedBody {
@@ -257,17 +698,25 @@ impl Body for TrackedBody {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref()
                     && !data.is_empty()
-                    && let Some(lease) = self.lease.as_ref()
                 {
-                    lease.mark_first_byte();
+                    if let Some(lease) = self.lease.as_ref() {
+                        lease.mark_first_byte();
+                    }
+                    if let Some(sniffer) = self.sniffer.as_mut() {
+                        sniffer.feed(data);
+                    }
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(err))) => {
+                self.sniffer = None;
                 self.lease = None;
                 Poll::Ready(Some(Err(err)))
             }
             Poll::Ready(None) => {
+                if let Some(mut sniffer) = self.sniffer.take() {
+                    sniffer.finish();
+                }
                 if let Some(lease) = self.lease.take() {
                     lease.mark_completed();
                     // Dropping `lease` here immediately frees `inflight_requests`.
@@ -1071,6 +1520,9 @@ async fn handle_routed_proxy(
             (raw_body_bytes, false, None, None)
         };
 
+    let path_str = parts.uri.path();
+    let is_create_response = parts.method == Method::POST && path_str == "/v1/responses";
+    let response_item_path = parse_response_item_path(path_str);
     let path_and_query = parts
         .uri
         .path_and_query()
@@ -1081,7 +1533,11 @@ async fn handle_routed_proxy(
     let mut exclude_mask = 0u64;
 
     for _ in 0..max_attempts {
-        let Some(lease) = state.router.acquire(analysis.clone(), exclude_mask) else {
+        let Some(lease) = (if let Some((resp_id, _)) = response_item_path {
+            state.router.acquire_for_response_id(resp_id, exclude_mask)
+        } else {
+            state.router.acquire(analysis.clone(), exclude_mask)
+        }) else {
             break;
         };
         exclude_mask |= 1u64 << lease.backend_idx();
@@ -1177,6 +1633,14 @@ async fn handle_routed_proxy(
                     }
                 }
 
+                // Evict deleted `/v1/responses/{id}` pin once upstream confirms deletion.
+                if parts.method == Method::DELETE
+                    && up_parts.status.is_success()
+                    && let Some((resp_id, true)) = response_item_path
+                {
+                    state.router.remove_response_pin(resp_id);
+                }
+
                 // For HEAD / 204 / 304 responses without body bytes, mark first byte now.
                 if parts.method == Method::HEAD
                     || up_parts.status == StatusCode::NO_CONTENT
@@ -1185,9 +1649,34 @@ async fn handle_routed_proxy(
                     lease.mark_first_byte();
                 }
 
+                let has_non_identity_encoding =
+                    up_parts.headers.get_all(CONTENT_ENCODING).iter().any(|v| {
+                        v.to_str()
+                            .map(|enc| !enc.trim().eq_ignore_ascii_case("identity"))
+                            .unwrap_or(true)
+                    });
+                let sniffer = if is_create_response
+                    && up_parts.status.is_success()
+                    && !has_non_identity_encoding
+                {
+                    let is_sse = up_parts
+                        .headers
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+                    Some(Box::new(ResponseIdSniffer::new(
+                        Arc::clone(&state.router),
+                        lease.backend_idx(),
+                        is_sse,
+                    )))
+                } else {
+                    None
+                };
+
                 let tracked = TrackedBody {
                     inner: up_body,
                     lease: Some(lease),
+                    sniffer,
                 };
                 return resp_builder
                     .body(ProxyBody::Stream(tracked))
@@ -1246,10 +1735,13 @@ fn is_hop_by_hop(name_lower: &str, dynamic_hop: &HashSet<String>) -> bool {
 }
 
 fn is_stripped_request_header(name: &HeaderName, dynamic_hop: &HashSet<String>) -> bool {
-    if *name == HOST {
+    let lower = name.as_str();
+    // Strip browser Origin / Sec-Fetch-* headers so Helios v0.7.10+ LAN endpoints do not
+    // reject proxied browser OpenAI clients with 403 Forbidden.
+    if *name == HOST || lower == "origin" || lower.starts_with("sec-fetch-") {
         return true;
     }
-    is_hop_by_hop(name.as_str(), dynamic_hop)
+    is_hop_by_hop(lower, dynamic_hop)
 }
 
 fn is_stripped_response_header(name: &HeaderName, dynamic_hop: &HashSet<String>) -> bool {
