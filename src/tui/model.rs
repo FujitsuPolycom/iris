@@ -1141,6 +1141,28 @@ pub enum TopAction {
     },
 }
 
+/// Destructive/mutating TUI action awaiting explicit `[y/Enter]` confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingConfirm {
+    ToggleBackendDrain {
+        target_idx: usize,
+        target_label: String,
+        admin_url: String,
+        backend_id: String,
+        /// `true` = drain (turn OFF), `false` = undrain (turn ON).
+        drain: bool,
+        clear_prefix: bool,
+        /// `true` when the backend is already draining (so `D` only clears prefix/pin LRU).
+        already_draining: bool,
+        /// `true` when draining this backend leaves zero active healthy backends.
+        is_last_active: bool,
+    },
+    ResetHistory {
+        target_idx: usize,
+        target_label: String,
+    },
+}
+
 /// Parsed response from `POST /admin/backends/{id}/{drain|undrain}` matching `BackendDrainStatus`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendToggleResult {
@@ -1237,6 +1259,7 @@ pub struct TopApp {
     pub active_target: usize,
     pub once_mode: bool,
     pub notice: Option<ActionNotice>,
+    pub pending_confirm: Option<PendingConfirm>,
 }
 
 impl TopApp {
@@ -1287,6 +1310,7 @@ impl TopApp {
             active_target: 0,
             once_mode: false,
             notice: None,
+            pending_confirm: None,
         }
     }
 
@@ -1411,6 +1435,9 @@ impl TopApp {
                 if target_idx == self.active_target {
                     self.load_active_from_slot();
                 }
+                // Reconcile any open confirmation modal against the newly mutated snapshot
+                // before publishing the toggle-result toast.
+                let _ = self.reconcile_pending_confirm(target_idx);
 
                 let cleared = info.prefix_cleared || (clear_prefix && info.draining);
                 if info.draining {
@@ -1513,6 +1540,59 @@ impl TopApp {
                 self.load_active_from_slot();
             }
         }
+        if let Some((kind, msg)) = self.reconcile_pending_confirm(idx) {
+            self.set_notice(kind, msg, Some(Duration::from_secs(4)));
+        }
+    }
+
+    /// Keep any pending backend confirmation coherent with live snapshots or toggle results:
+    /// cancel if the backend disappeared or already switched state, and refresh live flags.
+    fn reconcile_pending_confirm(&mut self, idx: usize) -> Option<(NoticeKind, String)> {
+        let mut stale_notice: Option<(NoticeKind, String)> = None;
+        if let Some(PendingConfirm::ToggleBackendDrain {
+            target_idx,
+            ref backend_id,
+            drain,
+            clear_prefix,
+            ref mut already_draining,
+            ref mut is_last_active,
+            ..
+        }) = self.pending_confirm
+            && target_idx == idx
+            && let Some(latest) = self.targets.get(idx).and_then(|t| t.snapshot.as_ref())
+        {
+            match latest.backends.iter().find(|b| b.id == *backend_id) {
+                None => {
+                    stale_notice = Some((
+                        NoticeKind::Warning,
+                        format!("⚠ Cancelled: backend '{backend_id}' is no longer present"),
+                    ));
+                }
+                Some(b) if !clear_prefix && b.draining == drain => {
+                    let state = if drain { "OFF (draining)" } else { "ON" };
+                    stale_notice = Some((
+                        NoticeKind::Info,
+                        format!("Cancelled: '{backend_id}' is already {state}"),
+                    ));
+                }
+                Some(b) => {
+                    let active_healthy = latest
+                        .backends
+                        .iter()
+                        .filter(|x| !x.draining && x.health == HealthState::Healthy)
+                        .count();
+                    *already_draining = b.draining;
+                    *is_last_active = drain
+                        && !b.draining
+                        && b.health == HealthState::Healthy
+                        && active_healthy <= 1;
+                }
+            }
+        }
+        if stale_notice.is_some() {
+            self.pending_confirm = None;
+        }
+        stale_notice
     }
 
     pub fn apply_error(&mut self, err: String) {
@@ -1530,6 +1610,7 @@ impl TopApp {
 
     pub fn select_target(&mut self, idx: usize) {
         if idx < self.targets.len() && idx != self.active_target {
+            self.pending_confirm = None;
             self.active_target = idx;
             self.load_active_from_slot();
         }
@@ -1593,6 +1674,68 @@ impl TopApp {
         ) {
             return TopAction::None;
         }
+        // Fail-closed confirmation modal: only `[y/Enter]` confirms and `[n/Esc]` cancels.
+        // All other keys are ignored so the operator cannot accidentally shift selection or
+        // trigger another command while deciding (`Ctrl+C` above still exits immediately).
+        if let Some(pending) = self.pending_confirm.clone() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.pending_confirm = None;
+                    match pending {
+                        PendingConfirm::ToggleBackendDrain {
+                            target_idx,
+                            admin_url,
+                            backend_id,
+                            drain,
+                            clear_prefix,
+                            ..
+                        } => {
+                            return TopAction::ToggleBackendDrain {
+                                target_idx,
+                                admin_url,
+                                backend_id,
+                                drain,
+                                clear_prefix,
+                            };
+                        }
+                        PendingConfirm::ResetHistory {
+                            target_idx,
+                            target_label,
+                        } => {
+                            if let Some(slot) = self.targets.get_mut(target_idx) {
+                                slot.history.reset();
+                                if let Some(ref snap) = slot.snapshot {
+                                    slot.history.push_snapshot(snap);
+                                }
+                            }
+                            if target_idx == self.active_target {
+                                self.load_active_from_slot();
+                            }
+                            let prefix = if self.targets.len() > 1 {
+                                format!("[{target_label}] ")
+                            } else {
+                                String::new()
+                            };
+                            self.set_notice(
+                                NoticeKind::Info,
+                                format!("✓ {prefix}Activity history & peaks reset"),
+                                Some(Duration::from_secs(3)),
+                            );
+                        }
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.pending_confirm = None;
+                    self.set_notice(
+                        NoticeKind::Info,
+                        "Cancelled".to_owned(),
+                        Some(Duration::from_secs(2)),
+                    );
+                }
+                _ => {}
+            }
+            return TopAction::None;
+        }
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => return TopAction::Quit,
             KeyCode::Tab | KeyCode::Char(']') => {
@@ -1622,35 +1765,54 @@ impl TopApp {
                     return TopAction::None;
                 };
                 let backend_id = selected.id.clone();
+                let already_draining = selected.draining;
                 let drain = if clear_prefix {
                     true
                 } else {
-                    !selected.draining
+                    !already_draining
                 };
-                let admin_url = self
+                let active_healthy = self.snapshot.as_ref().map_or(0, |s| {
+                    s.backends
+                        .iter()
+                        .filter(|b| !b.draining && b.health == HealthState::Healthy)
+                        .count()
+                });
+                let is_last_active = drain
+                    && !already_draining
+                    && selected.health == HealthState::Healthy
+                    && active_healthy <= 1;
+                let (target_label, admin_url) = self
                     .targets
                     .get(self.active_target)
-                    .map(|t| t.effective_admin_url().to_owned())
-                    .unwrap_or_else(|| self.target_url.clone());
-                return TopAction::ToggleBackendDrain {
+                    .map(|t| (t.label.clone(), t.effective_admin_url().to_owned()))
+                    .unwrap_or_else(|| (self.target_url.clone(), self.target_url.clone()));
+                self.pending_confirm = Some(PendingConfirm::ToggleBackendDrain {
                     target_idx: self.active_target,
+                    target_label,
                     admin_url,
                     backend_id,
                     drain,
                     clear_prefix,
-                };
+                    already_draining,
+                    is_last_active,
+                });
             }
             KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char(' ') => {
                 self.paused = !self.paused;
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
-                if let Some(slot) = self.targets.get_mut(self.active_target) {
-                    slot.history.reset();
-                    if let Some(ref snap) = slot.snapshot {
-                        slot.history.push_snapshot(snap);
-                    }
+                if self.snapshot.is_none() {
+                    return TopAction::None;
                 }
-                self.load_active_from_slot();
+                let target_label = self
+                    .targets
+                    .get(self.active_target)
+                    .map(|t| t.label.clone())
+                    .unwrap_or_else(|| self.target_url.clone());
+                self.pending_confirm = Some(PendingConfirm::ResetHistory {
+                    target_idx: self.active_target,
+                    target_label,
+                });
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 self.step_faster();

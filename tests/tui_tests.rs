@@ -355,7 +355,14 @@ fn interactive_hotkeys_and_windows_release_filter() {
     assert!(!app.handle_key(key_press(KeyCode::Char('s'))));
     assert_eq!(app.sort_mode, SortMode::Load);
 
+    // `r` opens a confirmation modal; `Esc` cancels without quitting, `y` confirms reset.
     assert!(!app.handle_key(key_press(KeyCode::Char('r'))));
+    assert!(app.pending_confirm.is_some());
+    assert!(!app.handle_key(key_press(KeyCode::Esc)));
+    assert!(app.pending_confirm.is_none());
+    assert!(!app.handle_key(key_press(KeyCode::Char('r'))));
+    assert!(!app.handle_key(key_press(KeyCode::Char('y'))));
+    assert!(app.pending_confirm.is_none());
     assert_eq!(app.history.len(), 1);
 
     assert!(app.handle_key(key_press(KeyCode::Char('q'))));
@@ -923,8 +930,41 @@ async fn interactive_backend_selection_and_live_drain_undrain_toggle() {
         assert_eq!(app.handle_key_action(ev), TopAction::None);
     }
 
-    // Pressing `d` on `pair-b` requests draining `pair-b`.
-    let action = app.handle_key_action(key_press(KeyCode::Char('d')));
+    // Pressing `d` on `pair-b` opens a confirmation modal first (never fires immediately);
+    // stray keys like `q`/`Down` are ignored while deciding, `n`/`Esc` cancels cleanly,
+    // and `y` / `Enter` emits the confirmed ToggleBackendDrain action.
+    assert_eq!(
+        app.handle_key_action(key_press(KeyCode::Char('d'))),
+        TopAction::None
+    );
+    assert!(app.pending_confirm.is_some());
+    let modal_frame = render_once_frame(&app, 120, 28);
+    assert!(modal_frame.contains("Confirm Drain Node"));
+    assert!(modal_frame.contains("Turn pair-b OFF (drain)?"));
+    assert!(modal_frame.contains("[y / Enter]"));
+    // Stray `q` or `Down` must NOT quit or change selection while confirming.
+    assert_eq!(
+        app.handle_key_action(key_press(KeyCode::Char('q'))),
+        TopAction::None
+    );
+    assert_eq!(
+        app.handle_key_action(key_press(KeyCode::Down)),
+        TopAction::None
+    );
+    assert_eq!(app.selected_backend_id.as_deref(), Some("pair-b"));
+    // `n` cancels cleanly.
+    assert_eq!(
+        app.handle_key_action(key_press(KeyCode::Char('n'))),
+        TopAction::None
+    );
+    assert!(app.pending_confirm.is_none());
+    // Re-open and confirm with `y`.
+    assert_eq!(
+        app.handle_key_action(key_press(KeyCode::Char('d'))),
+        TopAction::None
+    );
+    let action = app.handle_key_action(key_press(KeyCode::Char('y')));
+    assert!(app.pending_confirm.is_none());
     assert_eq!(
         action,
         TopAction::ToggleBackendDrain {
@@ -952,10 +992,13 @@ async fn interactive_backend_selection_and_live_drain_undrain_toggle() {
     app.apply_toggle_result(0, "pair-b", false, Err(err_unauth));
     assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Error);
 
-    // Shift+D emits clear_prefix=true; valid bearer token + trailing slash drains `pair-b` and clears prefix cleanly!
+    // Shift+D opens confirmation modal with clear_prefix=true; `Enter` confirms and drains `pair-b`!
     let shift_d =
         KeyEvent::new_with_kind(KeyCode::Char('D'), KeyModifiers::SHIFT, KeyEventKind::Press);
-    let act_clear = app.handle_key_action(shift_d);
+    assert_eq!(app.handle_key_action(shift_d), TopAction::None);
+    let clear_modal = render_once_frame(&app, 120, 28);
+    assert!(clear_modal.contains("Confirm Drain + Clear Prefix"));
+    let act_clear = app.handle_key_action(key_press(KeyCode::Enter));
     assert_eq!(
         act_clear,
         TopAction::ToggleBackendDrain {
@@ -992,8 +1035,15 @@ async fn interactive_backend_selection_and_live_drain_undrain_toggle() {
     let frame_drained = render_once_frame(&app, 120, 28);
     assert!(frame_drained.contains("pair-b → OFF"));
 
-    // Pressing `d` again on drained `pair-b` switches to undrain (turn ON).
-    let act_on = app.handle_key_action(key_press(KeyCode::Char('d')));
+    // Pressing `d` again on drained `pair-b` opens Enable confirmation; `y` emits undrain (turn ON).
+    assert_eq!(
+        app.handle_key_action(key_press(KeyCode::Char('d'))),
+        TopAction::None
+    );
+    let on_modal = render_once_frame(&app, 120, 28);
+    assert!(on_modal.contains("Confirm Enable Node"));
+    assert!(on_modal.contains("Turn pair-b ON (undrain)?"));
+    let act_on = app.handle_key_action(key_press(KeyCode::Char('y')));
     assert_eq!(
         act_on,
         TopAction::ToggleBackendDrain {
@@ -1364,11 +1414,229 @@ fn activity_graphs_toggle_120s_window_prefs_and_braille_rendering() {
         );
     }
 
-    // Shift+G toggles back to Bars cleanly, and `r` resets `graph_points`.
+    // Shift+G toggles back to Bars cleanly, and `r` + `y` confirms resetting `graph_points`.
     let shift_g =
         KeyEvent::new_with_kind(KeyCode::Char('G'), KeyModifiers::SHIFT, KeyEventKind::Press);
     assert!(!app.handle_key(shift_g));
     assert_eq!(app.activity_style, ActivityStyle::Bars);
     assert!(!app.handle_key(key_press(KeyCode::Char('r'))));
+    assert!(app.pending_confirm.is_some());
+    assert!(app.history.graph_points.len() > 1);
+    assert!(!app.handle_key(key_press(KeyCode::Char('y'))));
+    assert!(app.pending_confirm.is_none());
     assert_eq!(app.history.graph_points.len(), 1);
+}
+
+#[test]
+fn confirm_modal_last_active_warning_stale_cancel_ctrl_c_and_wide_mix_no_clip() {
+    use iris::tui::{NoticeKind, PendingConfirm};
+
+    // 1. Connecting state ignores `r` (never opens an invisible modal before first snapshot).
+    let mut connecting = TopApp::new("http://192.0.2.10:8055".to_owned(), 250, true);
+    assert!(!connecting.handle_key(key_press(KeyCode::Char('r'))));
+    assert!(connecting.pending_confirm.is_none());
+
+    // 2. Last-active drain warning renders cleanly at both 120x32 and 80x24, Ctrl+C still exits,
+    // and an external snapshot changing backend state auto-cancels stale confirmation.
+    let mut snap = sample_idle_4_backend_snapshot();
+    snap.backends[0].prefix_hits_total = 134;
+    snap.backends[0].least_loaded_total = 30;
+    snap.backends[0].soft_pd_steers_total = 7;
+    snap.backends[1].draining = true;
+    snap.backends[2].draining = true;
+    snap.backends[3].draining = true;
+    snap.healthy_backends = 1;
+    snap.draining_backends = 3;
+
+    let mut app = TopApp::new("http://192.0.2.10:8055".to_owned(), 250, true);
+    app.apply_snapshot(snap.clone());
+
+    // Verify 3-digit `Mix (H/L/S)` (`H:134 L:30 S:7`) does NOT clip in wide mode (120 cols).
+    let wide_frame = render_once_frame(&app, 120, 32);
+    assert!(
+        wide_frame.contains("H:134 L:30 S:7"),
+        "wide Mix column must not clip 3-digit counts:\n{wide_frame}"
+    );
+
+    // Pressing `d` on the sole active backend flags `is_last_active = true` and warns in modal.
+    assert!(!app.handle_key(key_press(KeyCode::Char('d'))));
+    assert!(matches!(
+        app.pending_confirm,
+        Some(PendingConfirm::ToggleBackendDrain {
+            is_last_active: true,
+            ..
+        })
+    ));
+    for (w, h) in [(120u16, 32u16), (80u16, 24u16)] {
+        let f = render_once_frame(&app, w, h);
+        assert!(
+            f.contains("0 active backends"),
+            "missing warning at {w}x{h}"
+        );
+        assert!(f.contains("[y / Enter]"), "missing confirm key at {w}x{h}");
+        assert!(f.contains("[n / Esc]"), "missing cancel key at {w}x{h}");
+    }
+
+    // Ctrl+C still quits immediately even while confirmation modal is open.
+    let ctrl_c = KeyEvent::new_with_kind(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+    );
+    assert!(app.handle_key(ctrl_c));
+
+    // Stale-snapshot auto-cancellation: if backend is already drained externally while modal is
+    // open, applying the fresh snapshot cancels the pending confirmation with an info notice.
+    let mut external_drained = snap.clone();
+    external_drained.backends[0].draining = true;
+    app.apply_snapshot(external_drained);
+    assert!(app.pending_confirm.is_none());
+    assert!(app.notice.as_ref().unwrap().text.contains("already OFF"));
+
+    // Reset modal renders cleanly too, and `--once` suppresses modals.
+    assert!(!app.handle_key(key_press(KeyCode::Char('r'))));
+    let rst_frame = render_once_frame(&app, 120, 32);
+    assert!(rst_frame.contains("Confirm Reset Stats"));
+    app.once_mode = true;
+    let once_frame = render_once_frame(&app, 120, 32);
+    assert!(!once_frame.contains("Confirm Reset Stats"));
+    app.once_mode = false;
+    assert!(!app.handle_key(key_press(KeyCode::Esc)));
+
+    // 3. `D` on an already-draining backend shows accurate "Confirm Clear Prefix" copy and
+    // survives fresh snapshots without false auto-cancellation.
+    let shift_d =
+        KeyEvent::new_with_kind(KeyCode::Char('D'), KeyModifiers::SHIFT, KeyEventKind::Press);
+    assert!(!app.handle_key(shift_d));
+    let clear_only = render_once_frame(&app, 120, 32);
+    assert!(clear_only.contains("Confirm Clear Prefix"));
+    assert!(clear_only.contains("Clear prefix/pin LRU on fast-pair0?"));
+    let mut still_draining = snap.clone();
+    still_draining.backends[0].draining = true;
+    app.apply_snapshot(still_draining);
+    assert!(
+        app.pending_confirm.is_some(),
+        "D clear-prefix confirm must survive fresh snapshots on already-draining backend"
+    );
+    assert!(!app.handle_key(key_press(KeyCode::Char('n'))));
+
+    // 4. Live `is_last_active` flips false -> true -> false via both `apply_toggle_result`
+    // and `apply_snapshot`, and backend disappearance auto-cancels with Warning notice.
+    let mut two_up = sample_idle_4_backend_snapshot();
+    two_up.backends[2].draining = true;
+    two_up.backends[3].draining = true;
+    two_up.healthy_backends = 2;
+    two_up.draining_backends = 2;
+    let mut multi = TopApp::new_multi(
+        vec![
+            TargetSpec {
+                label: "funnel".to_owned(),
+                url: "http://192.0.2.10:8055".to_owned(),
+                admin_url: None,
+            },
+            TargetSpec {
+                label: "spark".to_owned(),
+                url: "http://192.0.2.20:8050".to_owned(),
+                admin_url: None,
+            },
+        ],
+        250,
+        true,
+    );
+    multi.apply_snapshot_for(0, two_up.clone());
+    assert!(!multi.handle_key(key_press(KeyCode::Char('d'))));
+    assert!(matches!(
+        multi.pending_confirm,
+        Some(PendingConfirm::ToggleBackendDrain {
+            is_last_active: false,
+            ..
+        })
+    ));
+    // Multi-cluster modal renders `[funnel]` scope prefix cleanly across sizes/themes.
+    let multi_frame = render_once_frame(&multi, 120, 32);
+    assert!(multi_frame.contains("[funnel] fast-pair0"));
+    for (w, h) in [(20u16, 8u16), (28u16, 8u16), (40u16, 12u16)] {
+        let f = render_once_frame(&multi, w, h);
+        assert!(f.contains("OK"), "confirm button missing at {w}x{h}:\n{f}");
+        assert!(f.contains("No"), "cancel button missing at {w}x{h}:\n{f}");
+    }
+    for theme in [
+        iris::tui::TopTheme::Slate,
+        iris::tui::TopTheme::Nord,
+        iris::tui::TopTheme::Amber,
+        iris::tui::TopTheme::Mono,
+        iris::tui::TopTheme::Prism,
+    ] {
+        multi.theme = theme;
+        let f = render_once_frame(&multi, 100, 26);
+        assert!(!f.contains('\x1b'));
+        assert!(f.contains("[y / Enter]"));
+    }
+
+    // Peer `fast-pair1` finishes draining via `apply_toggle_result` -> open modal for `fast-pair0`
+    // immediately flips `is_last_active` to `true` without waiting for next poll!
+    multi.apply_toggle_result(
+        0,
+        "fast-pair1",
+        false,
+        Ok(iris::tui::BackendToggleResult {
+            id: "fast-pair1".to_owned(),
+            draining: true,
+            health: Some(HealthState::Healthy),
+            inflight_requests: 0,
+            healthy_backends: Some(1),
+            draining_backends: Some(3),
+            prefix_cleared: false,
+        }),
+    );
+    assert!(matches!(
+        multi.pending_confirm,
+        Some(PendingConfirm::ToggleBackendDrain {
+            is_last_active: true,
+            ..
+        })
+    ));
+
+    // Peer recovers on next snapshot -> `is_last_active` flips back to `false`.
+    multi.apply_snapshot_for(0, two_up.clone());
+    assert!(matches!(
+        multi.pending_confirm,
+        Some(PendingConfirm::ToggleBackendDrain {
+            is_last_active: false,
+            ..
+        })
+    ));
+
+    // Backend disappears from snapshot -> auto-cancels pending confirmation with Warning toast.
+    let mut removed = two_up;
+    removed.backends.retain(|b| b.id != "fast-pair0");
+    multi.apply_snapshot_for(0, removed);
+    assert!(multi.pending_confirm.is_none());
+    assert_eq!(multi.notice.as_ref().unwrap().kind, NoticeKind::Warning);
+    assert!(
+        multi
+            .notice
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("no longer present")
+    );
+
+    // 5. Wide table widths across 112, 120, 124, and 140 cols fit both 3-digit `Mix` and `Alarms`.
+    let mut heavy = sample_heavy_pressure_snapshot();
+    heavy.backends[0].prefix_hits_total = 134;
+    heavy.backends[0].least_loaded_total = 30;
+    heavy.backends[0].soft_pd_steers_total = 7;
+    let mut layout_app = TopApp::new("http://192.0.2.10:8055".to_owned(), 250, true);
+    layout_app.apply_snapshot(heavy);
+    for w in [112u16, 120u16, 124u16, 140u16] {
+        let f = render_once_frame(&layout_app, w, 32);
+        assert!(
+            f.contains("H:134 L:30 S:7"),
+            "3-digit Mix clipped at width {w}:\n{f}"
+        );
+        if w >= 120 {
+            assert!(f.contains("e:3"), "Alarms e:3 clipped at width {w}:\n{f}");
+        }
+    }
 }

@@ -1388,6 +1388,7 @@ async fn integration_heterogeneous_weighted_multi_target_alias_and_cross_tier_fa
             max_prefix_imbalance: Some(1),
             aliases: vec![
                 parse_model_alias("unified=Model-6K|Model-Spark?enable_thinking=true").unwrap(),
+                parse_model_alias("Model-6K=Model-6K|Model-Spark").unwrap(),
                 parse_model_alias("any=*").unwrap(),
             ],
             ..Default::default()
@@ -1434,6 +1435,21 @@ async fn integration_heterogeneous_weighted_multi_target_alias_and_cross_tier_fa
     assert_eq!(any["flare"]["max_concurrency"], 48);
     assert_eq!(
         any["flare"]["backends"],
+        serde_json::json!(["tier-6k", "tier-spark"])
+    );
+
+    // Self-named multi-target alias replaces the raw `Model-6K` entry (zero duplicate IDs)
+    // and advertises combined `max_concurrency: 48` across both tiers.
+    let model_6k_entries: Vec<&serde_json::Value> =
+        data.iter().filter(|m| m["id"] == "Model-6K").collect();
+    assert_eq!(
+        model_6k_entries.len(),
+        1,
+        "self-named alias must replace raw model entry without duplicates"
+    );
+    assert_eq!(model_6k_entries[0]["flare"]["max_concurrency"], 48);
+    assert_eq!(
+        model_6k_entries[0]["flare"]["backends"],
         serde_json::json!(["tier-6k", "tier-spark"])
     );
 

@@ -4,6 +4,8 @@ A lean, pure-Rust, HyperFlare-native prefix-aware and Soft-PD (Prefill-Decode is
 
 `Apache-2.0` · Rust `2024` (MSRV `1.88`) · `#![forbid(unsafe_code)]` · **11 direct core crates** (`--no-default-features`)
 
+![iris top — live 4x TP2 SM120 + GB10 HyperFlare cluster](docs/iris-top.png)
+
 ## Features
 
 - **Prefix-Sticky + Soft-PD & Disaggregated PD scheduling:** Chained 256-byte BLAKE3 prefix blocks + multi-turn anchors (zero-copy base64 image hashing, single-pass JSON), TTFT prefill release, weighted heterogeneous tiers (`weight=W`), automatic shared-Selene pool grouping via `GET /v1/model/info` (`flare.selene.scope_id`), disaggregated Decode awareness (relaxes Soft-PD on healthy remote-prefill nodes and penalizes `strict_failed` / `fallback` handoffs), and Selene intake backpressure avoidance.
@@ -11,7 +13,7 @@ A lean, pure-Rust, HyperFlare-native prefix-aware and Soft-PD (Prefill-Decode is
 - **Auto restart recovery & adaptive KV feedback:** Detects upstream `flare` restarts (`flare_uptime_seconds` or monotonic counter drops), auto-clears only that backend's prefix LRU, `/v1/responses` pins, and `ContinuationService` pins and refreshes `/v1/models`, and dials down prefix stickiness (`0.35×`) under KV eviction thrash (`>90%` KV).
 - **Zero-copy HTTP/1.1 + HTTP/2 (`h2c`) gRPC + SSE & browser compat:** Automatic pre-response failover, merged `/v1/models` (summed `flare.max_concurrency`), bounded LRU replica pinning for `/v1/responses` (`previous_response_id` + `GET`/`DELETE`/`cancel`/`input_items`) and `flare code` gRPC (`/flare.continuations.v1.ContinuationService/*`, including streaming `Append` and bidirectional `Session`), strips browser `Origin` / `Sec-Fetch-*` headers for Helios `v0.7.10+`, graceful `SIGTERM` stream draining (`--shutdown-timeout-ms`), end-to-end `x-request-id` tracing, and `x-iris-backend` / `x-iris-reason` headers.
 - **Model aliases & live ops:** Single, multi-target (`|`), and wildcard (`*`) aliases with default `core_parameters`; opt-in fail-closed admin drain/undrain (`--admin-listen` / `--admin-token-file` / `IRIS_ADMIN_TOKEN`); declarative `--config iris.json` with atomic `SIGHUP` / `POST /admin/reload`.
-- **Full Flare `/metrics` aggregation & `iris top`:** Aggregated Prometheus & JSON (`?format=json`) metrics plus an interactive multi-cluster TUI with 1-key node drain/undrain, selectable themes, and toggleable HyperFlare-style Braille activity graphs (`g`).
+- **Full Flare `/metrics` aggregation & `iris top`:** Aggregated Prometheus & JSON (`?format=json`) metrics plus an interactive multi-cluster TUI with confirmed node drain/undrain, selectable themes, and toggleable HyperFlare-style Braille activity graphs (`g`).
 
 ## Install
 
@@ -19,7 +21,7 @@ Download verified prebuilt binaries (`x86_64` & `aarch64` Linux full/headless bu
 
 ```bash
 ARCH=$(uname -m)
-curl -fsSL "https://github.com/FujitsuPolycom/iris/releases/download/v0.10.0/iris-v0.10.0-${ARCH}-unknown-linux-gnu.tar.gz" \
+curl -fsSL "https://github.com/FujitsuPolycom/iris/releases/download/v0.10.1/iris-v0.10.1-${ARCH}-unknown-linux-gnu.tar.gz" \
   | tar -xz -C /tmp iris
 sudo install -m 0755 /tmp/iris /usr/local/bin/iris && rm -f /tmp/iris
 ```
@@ -98,9 +100,9 @@ iris top http://192.0.2.10:8055 --once --no-color
 | `--activity-style` / `g` | Toggle & persist `Live Activity` style: `bars` *(sparklines)* or `graphs` *(HyperFlare Braille 120s charts)* (`--activity-style` > `IRIS_ACTIVITY_STYLE` > `top.json`) |
 | `--admin-token-file` | Bearer token file for `d`/`D` (`IRIS_ADMIN_TOKEN` > flag > `IRIS_ADMIN_TOKEN_FILE`) |
 | `--interval-ms` / `--once` / `--no-color` | Poll rate (`100..=10000` ms, default `250`), single-frame stdout dump, monochrome |
-| `↑`/`↓` · `j`/`k` · `d` · `D` | Select backend (`▸`) · toggle OFF (`drain`) / ON (`undrain`) · drain + clear prefix LRU |
+| `↑`/`↓` · `j`/`k` · `d` · `D` | Select backend (`▸`) · toggle OFF (`drain`) / ON (`undrain`) · drain + clear prefix LRU *(confirms with `y`/`Enter`)* |
 | `Tab` / `1`–`9` · `f` · `s` | Switch cluster tabs · toggle wide/compact · cycle sort (`order`/`load`/`weight`/`id`) |
-| `p`/`Space` · `r` · `+`/`-` · `q` | Pause · reset sparklines · adjust rate · quit |
+| `p`/`Space` · `r` · `+`/`-` · `q` | Pause · reset activity history & peaks *(confirms with `y`/`Enter`)* · adjust rate · quit |
 
 ## Embed & Test
 

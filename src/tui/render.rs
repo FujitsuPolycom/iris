@@ -8,14 +8,15 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Axis, Block, BorderType, Borders, Cell, Chart, Dataset, GraphType, Paragraph, Row, Table, Wrap,
+    Axis, Block, BorderType, Borders, Cell, Chart, Clear, Dataset, GraphType, Paragraph, Row,
+    Table, Wrap,
 };
 
 use crate::metrics::HealthState;
 use crate::tui::model::{
-    ActivityStyle, BackendStatus, GRAPH_WINDOW_SECS, HISTORY_LEN, NoticeKind, StatusSnapshot,
-    TopApp, TopTheme, format_latency_ms, format_tok_rate, format_tokens, format_uptime,
-    format_weight, ordered_backends, render_sparkline,
+    ActivityStyle, BackendStatus, GRAPH_WINDOW_SECS, HISTORY_LEN, NoticeKind, PendingConfirm,
+    StatusSnapshot, TopApp, TopTheme, format_latency_ms, format_tok_rate, format_tokens,
+    format_uptime, format_weight, ordered_backends, render_sparkline,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -341,6 +342,12 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, app: &TopApp) {
     render_kpi_cards(frame, sections[0], snap, app, &pal);
     render_backends_table(frame, sections[1], snap, app, &pal);
     render_bottom_panels(frame, sections[2], snap, app, &pal);
+
+    if !app.once_mode
+        && let Some(ref confirm) = app.pending_confirm
+    {
+        render_confirm_modal(frame, area, confirm, app.targets.len() > 1, &pal);
+    }
 }
 
 fn render_header(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: &Palette) {
@@ -993,6 +1000,7 @@ fn render_backends_table(
     pal: &Palette,
 ) {
     let wide = !app.compact_mode && area.width >= 112;
+    let extra_wide = wide && area.width >= 124;
     let interactive = !app.once_mode;
     let ordered = ordered_backends(snap, app.sort_mode);
     let selected_id = if interactive {
@@ -1079,7 +1087,7 @@ fn render_backends_table(
             };
             let s_color = load_color(slot_ratio, pal);
             let slots_cell = if wide {
-                let bw = 5usize;
+                let bw = if extra_wide { 5usize } else { 4usize };
                 let filled = ((slot_ratio * bw as f64).round() as usize).min(bw);
                 Cell::from(Line::from(vec![
                     Span::styled("█".repeat(filled), pal.fg(s_color)),
@@ -1111,7 +1119,8 @@ fn render_backends_table(
             let kv_cell = if kv_tot == 0 {
                 Cell::from(Span::styled("—", pal.dim_style()))
             } else if wide {
-                let mut bar = stacked_kv_bar(kv_act, kv_cch, kv_tot, 5, pal);
+                let kv_bw = if extra_wide { 5usize } else { 4usize };
+                let mut bar = stacked_kv_bar(kv_act, kv_cch, kv_tot, kv_bw, pal);
                 bar.spans.push(Span::styled(
                     format!(" {}/{} ", format_tokens(kv_act), format_tokens(kv_tot)),
                     pal.fg(pal.text),
@@ -1189,7 +1198,7 @@ fn render_backends_table(
         })
         .collect();
 
-    let widths: Vec<Constraint> = if wide {
+    let widths: Vec<Constraint> = if extra_wide {
         vec![
             Constraint::Length(15),
             Constraint::Length(4),
@@ -1198,8 +1207,20 @@ fn render_backends_table(
             Constraint::Length(24),
             Constraint::Length(6),
             Constraint::Length(6),
-            Constraint::Length(13),
+            Constraint::Length(16),
             Constraint::Min(23),
+        ]
+    } else if wide {
+        vec![
+            Constraint::Length(15),
+            Constraint::Length(4),
+            Constraint::Length(10),
+            Constraint::Length(8),
+            Constraint::Length(23),
+            Constraint::Length(6),
+            Constraint::Length(6),
+            Constraint::Length(15),
+            Constraint::Min(15),
         ]
     } else {
         vec![
@@ -1877,6 +1898,174 @@ fn render_traffic_and_aliases_panel(
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn render_confirm_modal(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    confirm: &PendingConfirm,
+    multi_cluster: bool,
+    pal: &Palette,
+) {
+    if area.width < 20 || area.height < 6 {
+        return;
+    }
+
+    let (title_raw, accent, headline, detail, warning): (
+        &str,
+        Color,
+        String,
+        String,
+        Option<String>,
+    ) = match confirm {
+        PendingConfirm::ToggleBackendDrain {
+            target_label,
+            backend_id,
+            drain,
+            clear_prefix,
+            already_draining,
+            is_last_active,
+            ..
+        } => {
+            let scope = if multi_cluster {
+                format!("[{}] ", truncate_chars(target_label, 16))
+            } else {
+                String::new()
+            };
+            let bid = truncate_chars(backend_id, 24);
+            if *drain && *clear_prefix && *already_draining {
+                (
+                    "⚠ Confirm Clear Prefix",
+                    pal.orange,
+                    format!("Clear prefix/pin LRU on {scope}{bid}?"),
+                    "Prefix, response & gRPC pins for this draining node are cleared.".to_owned(),
+                    None,
+                )
+            } else if *drain && *clear_prefix {
+                (
+                    if *is_last_active {
+                        "⚠ Confirm Last-Active Drain + Clear"
+                    } else {
+                        "⚠ Confirm Drain + Clear Prefix"
+                    },
+                    if *is_last_active {
+                        pal.rose
+                    } else {
+                        pal.orange
+                    },
+                    format!("Drain {scope}{bid} and clear prefix/pin LRU?"),
+                    "Active requests finish; prefix, response & gRPC pins are cleared.".to_owned(),
+                    is_last_active.then(|| "⚠ WARNING: 0 active backends will remain!".to_owned()),
+                )
+            } else if *drain {
+                (
+                    if *is_last_active {
+                        "⚠ Confirm Last-Active Drain"
+                    } else {
+                        "⚠ Confirm Drain Node"
+                    },
+                    if *is_last_active { pal.rose } else { pal.amber },
+                    format!("Turn {scope}{bid} OFF (drain)?"),
+                    "In-flight requests finish; new traffic routes to peers.".to_owned(),
+                    is_last_active.then(|| "⚠ WARNING: 0 active backends will remain!".to_owned()),
+                )
+            } else {
+                (
+                    "Confirm Enable Node",
+                    pal.emerald,
+                    format!("Turn {scope}{bid} ON (undrain)?"),
+                    "Backend will immediately accept new routed traffic.".to_owned(),
+                    None,
+                )
+            }
+        }
+        PendingConfirm::ResetHistory { target_label, .. } => {
+            let scope = if multi_cluster {
+                format!(" for [{}]", truncate_chars(target_label, 18))
+            } else {
+                String::new()
+            };
+            (
+                "⚠ Confirm Reset Stats",
+                pal.amber,
+                format!("Reset live activity history & peaks{scope}?"),
+                "Clears sparklines, 120s Braille graphs, and observed peaks.".to_owned(),
+                None,
+            )
+        }
+    };
+
+    let desired_h: u16 = if warning.is_some() { 8 } else { 7 };
+    let modal_h = desired_h.min(area.height.saturating_sub(2)).max(5);
+    let modal_w = area.width.saturating_sub(4).clamp(20, 66).min(area.width);
+    let x = area.x + (area.width.saturating_sub(modal_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(modal_h)) / 2;
+    let popup = Rect::new(x, y, modal_w, modal_h);
+
+    let inner_w = modal_w.saturating_sub(2) as usize;
+    let max_text = inner_w.saturating_sub(2).max(1);
+    let title = format!(
+        " {} ",
+        truncate_chars(title_raw, inner_w.saturating_sub(2).max(1))
+    );
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(6);
+    lines.push(Line::from(Span::styled(
+        truncate_chars(&headline, max_text),
+        pal.bold(pal.text),
+    )));
+    if modal_h >= 7 {
+        lines.push(Line::from(Span::styled(
+            truncate_chars(&detail, max_text),
+            pal.dim_style(),
+        )));
+    }
+    if let Some(warn) = warning {
+        lines.push(Line::from(Span::styled(
+            truncate_chars(&warn, max_text),
+            pal.bold(pal.rose),
+        )));
+    }
+    if modal_h >= 6 {
+        lines.push(Line::from(""));
+    }
+    let btn_line = if inner_w >= 38 {
+        Line::from(vec![
+            Span::styled("[y / Enter]", pal.bold(accent)),
+            Span::styled(" Confirm   ", pal.fg(pal.text)),
+            Span::styled("[n / Esc]", pal.bold(pal.cyan)),
+            Span::styled(" Cancel", pal.dim_style()),
+        ])
+    } else if inner_w >= 20 {
+        Line::from(vec![
+            Span::styled("[y/↵]", pal.bold(accent)),
+            Span::styled(" OK  ", pal.fg(pal.text)),
+            Span::styled("[n/Esc]", pal.bold(pal.cyan)),
+            Span::styled(" No", pal.dim_style()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("[y]", pal.bold(accent)),
+            Span::styled(" OK ", pal.fg(pal.text)),
+            Span::styled("[n]", pal.bold(pal.cyan)),
+            Span::styled(" No", pal.dim_style()),
+        ])
+    };
+    lines.push(btn_line);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pal.bold(accent))
+        .title(Span::styled(title, pal.bold(accent)));
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .alignment(Alignment::Center),
+        popup,
+    );
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

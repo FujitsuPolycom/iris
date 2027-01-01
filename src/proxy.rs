@@ -1502,7 +1502,13 @@ async fn handle_models(state: Arc<ProxyState>) -> Response<ProxyBody> {
                     flare_obj.insert("backends".to_owned(), serde_json::json!(matched_backends));
                 }
             }
-            data.push(aliased);
+            if let Some(pos) = data.iter().position(|item| {
+                item.get("id").and_then(|v| v.as_str()) == Some(alias.alias.as_str())
+            }) {
+                data[pos] = aliased;
+            } else {
+                data.push(aliased);
+            }
         }
     }
 
