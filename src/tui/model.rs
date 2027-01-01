@@ -25,6 +25,8 @@ pub const MIN_INTERVAL_MS: u64 = 100;
 pub const MAX_INTERVAL_MS: u64 = 10_000;
 pub const INTERACTIVE_MAX_INTERVAL_MS: u64 = 5_000;
 pub const HISTORY_LEN: usize = 60;
+pub const GRAPH_WINDOW_SECS: f64 = 120.0;
+pub const MAX_GRAPH_POINTS: usize = 1_200;
 
 const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const INTERVAL_STEPS_MS: [u64; 7] = [100, 150, 250, 500, 1_000, 2_000, 5_000];
@@ -90,11 +92,52 @@ impl TopTheme {
     }
 }
 
+/// Visual style for the `Live Activity` panel in `iris top` (toggle live with `g`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ActivityStyle {
+    /// Compact 1-row Unicode block sparklines (default).
+    #[default]
+    #[value(alias = "bar", alias = "spark", alias = "sparklines")]
+    Bars,
+    /// HyperFlare-style Braille line charts (`ratatui::widgets::Chart`) over a rolling 120s window.
+    #[value(alias = "graph", alias = "charts", alias = "chart", alias = "flare")]
+    Graphs,
+}
+
+impl ActivityStyle {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Bars => Self::Graphs,
+            Self::Graphs => Self::Bars,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bars => "bars",
+            Self::Graphs => "graphs",
+        }
+    }
+
+    pub fn parse_name(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bars" | "bar" | "spark" | "sparklines" => Ok(Self::Bars),
+            "graphs" | "graph" | "charts" | "chart" | "flare" => Ok(Self::Graphs),
+            other => Err(format!(
+                "unknown activity style '{other}': expected one of bars, graphs"
+            )),
+        }
+    }
+}
+
 /// Persisted `iris top` user preferences (`top.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TopPrefs {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity_style: Option<String>,
 }
 
 const MAX_TOP_PREFS_BYTES: u64 = 64 * 1024;
@@ -156,6 +199,30 @@ pub fn resolve_top_prefs_path_from_env(
     }
 }
 
+/// Load saved `iris top` preferences from `path`, returning `TopPrefs::default()` on missing or invalid data.
+pub fn load_saved_prefs_from_path(path: &Path) -> TopPrefs {
+    use std::io::Read as _;
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return TopPrefs::default();
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return TopPrefs::default();
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_TOP_PREFS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return TopPrefs::default();
+    }
+    if bytes.len() as u64 > MAX_TOP_PREFS_BYTES {
+        return TopPrefs::default();
+    }
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
 /// Load a previously saved `iris top` theme from the default per-user preferences path.
 /// Missing, unreadable, corrupt, or unknown entries gracefully return `None`.
 pub fn load_saved_theme() -> Option<TopTheme> {
@@ -165,28 +232,28 @@ pub fn load_saved_theme() -> Option<TopTheme> {
 
 /// Load a saved `iris top` theme from `path`, returning `None` on missing or invalid data.
 pub fn load_saved_theme_from_path(path: &Path) -> Option<TopTheme> {
-    use std::io::Read as _;
-
-    let file = std::fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_TOP_PREFS_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_TOP_PREFS_BYTES {
-        return None;
-    }
-    let prefs: TopPrefs = serde_json::from_slice(&bytes).ok()?;
+    let prefs = load_saved_prefs_from_path(path);
     let name = prefs.theme.as_deref()?;
     TopTheme::parse_name(name).ok()
 }
 
-/// Atomically persist `theme` to `path` (creates parent directory if needed, uses exclusive
+/// Load a previously saved `iris top` activity style from the default per-user preferences path.
+pub fn load_saved_activity_style() -> Option<ActivityStyle> {
+    let path = default_top_prefs_path()?;
+    load_saved_activity_style_from_path(&path)
+}
+
+/// Load a saved `iris top` activity style from `path`, returning `None` on missing or invalid data.
+pub fn load_saved_activity_style_from_path(path: &Path) -> Option<ActivityStyle> {
+    let prefs = load_saved_prefs_from_path(path);
+    let name = prefs.activity_style.as_deref()?;
+    ActivityStyle::parse_name(name).ok()
+}
+
+/// Atomically persist `prefs` to `path` (creates parent directory if needed, uses exclusive
 /// temp-file creation `O_EXCL`, closes handle before rename/unlink for Windows compatibility,
 /// and cleans up temporary files on error).
-pub fn save_theme_to_path(path: &Path, theme: TopTheme) -> Result<(), String> {
+pub fn save_prefs_to_path(path: &Path, prefs: &TopPrefs) -> Result<(), String> {
     use std::io::Write as _;
 
     let parent = path
@@ -196,11 +263,8 @@ pub fn save_theme_to_path(path: &Path, theme: TopTheme) -> Result<(), String> {
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("failed to create config dir '{}': {e}", parent.display()))?;
 
-    let prefs = TopPrefs {
-        theme: Some(theme.label().to_owned()),
-    };
     let mut payload =
-        serde_json::to_vec_pretty(&prefs).map_err(|e| format!("failed to serialize prefs: {e}"))?;
+        serde_json::to_vec_pretty(prefs).map_err(|e| format!("failed to serialize prefs: {e}"))?;
     payload.push(b'\n');
 
     let seq = PREFS_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -226,6 +290,20 @@ pub fn save_theme_to_path(path: &Path, theme: TopTheme) -> Result<(), String> {
     Ok(())
 }
 
+/// Atomically persist `theme` to `path`, preserving any existing valid `activity_style`.
+pub fn save_theme_to_path(path: &Path, theme: TopTheme) -> Result<(), String> {
+    let existing = load_saved_prefs_from_path(path);
+    let prefs = TopPrefs {
+        theme: Some(theme.label().to_owned()),
+        activity_style: existing
+            .activity_style
+            .as_deref()
+            .and_then(|s| ActivityStyle::parse_name(s).ok())
+            .map(|s| s.label().to_owned()),
+    };
+    save_prefs_to_path(path, &prefs)
+}
+
 /// Configuration for `iris top`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TopConfig {
@@ -234,6 +312,7 @@ pub struct TopConfig {
     pub once: bool,
     pub no_color: bool,
     pub theme: TopTheme,
+    pub activity_style: ActivityStyle,
     pub admin_token: Option<String>,
 }
 
@@ -245,6 +324,7 @@ impl fmt::Debug for TopConfig {
             .field("once", &self.once)
             .field("no_color", &self.no_color)
             .field("theme", &self.theme)
+            .field("activity_style", &self.activity_style)
             .field(
                 "admin_token",
                 &self.admin_token.as_ref().map(|_| "[REDACTED]"),
@@ -426,6 +506,7 @@ pub struct StatusSnapshot {
     pub total_prefix_hits: u64,
     pub total_response_pins: u64,
     pub total_continuation_pins: u64,
+    pub total_adapter_cohort_hits: u64,
     pub prefix_hit_rate: f64,
     pub total_soft_pd_steers: u64,
     pub ttft: Option<TtftSummary>,
@@ -477,7 +558,15 @@ pub struct BackendStatus {
     pub prefix_hits_total: u64,
     pub response_pins_total: u64,
     pub continuation_pins_total: u64,
+    pub adapter_cohort_hits_total: u64,
     pub soft_pd_steers_total: u64,
+    pub disaggregated_decode: bool,
+    pub recent_handoff_fallbacks: u64,
+    pub recent_handoff_strict_failures: u64,
+    pub handoff_rpc_avg_ms: f64,
+    pub selene_scope_ready: bool,
+    pub adapters_count: usize,
+    pub active_adapters_count: usize,
     pub least_loaded_total: u64,
     pub fallback_total: u64,
     pub failovers_total: u64,
@@ -508,7 +597,15 @@ impl Default for BackendStatus {
             prefix_hits_total: 0,
             response_pins_total: 0,
             continuation_pins_total: 0,
+            adapter_cohort_hits_total: 0,
             soft_pd_steers_total: 0,
+            disaggregated_decode: false,
+            recent_handoff_fallbacks: 0,
+            recent_handoff_strict_failures: 0,
+            handoff_rpc_avg_ms: 0.0,
+            selene_scope_ready: false,
+            adapters_count: 0,
+            active_adapters_count: 0,
             least_loaded_total: 0,
             fallback_total: 0,
             failovers_total: 0,
@@ -599,6 +696,8 @@ impl BackendStatus {
 
     pub fn has_alarm(&self) -> bool {
         self.kv_eviction_pressure
+            || self.recent_handoff_strict_failures > 0
+            || self.recent_handoff_fallbacks > 0
             || self.telemetry.parked_requests > 0
             || self.telemetry.swapped_requests > 0
             || self.telemetry.preemptions_total > 0
@@ -730,7 +829,16 @@ impl StatusSnapshot {
     }
 }
 
-/// 60-sample ring buffer backing the live activity sparklines.
+/// One timestamped fleet activity sample for HyperFlare-style Braille line charts.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ActivityPoint {
+    pub decode_tok_s: f64,
+    pub prefill_tok_s: f64,
+    pub active_reqs: f64,
+    pub inflight_prefill: f64,
+}
+
+/// 60-sample sparkline ring buffer plus 120-second timestamped series for Braille line charts.
 #[derive(Debug, Clone, Default)]
 pub struct MetricHistory {
     /// Stored at 10x scale (`0.1 tok/s` resolution) so low-rate activity renders smoothly.
@@ -738,13 +846,28 @@ pub struct MetricHistory {
     pub active_reqs: VecDeque<u64>,
     pub inflight_prefill: VecDeque<u64>,
     pub peak_tok_per_sec: f64,
+    pub peak_prefill_tok_per_sec: f64,
     pub peak_active_reqs: u64,
     pub peak_inflight_prefill: u64,
+    start: Option<Instant>,
+    /// Rolling 120-second history (`(elapsed_secs, point)`) for Braille line charts.
+    pub graph_points: VecDeque<(f64, ActivityPoint)>,
 }
 
 impl MetricHistory {
     pub fn push_snapshot(&mut self, snap: &StatusSnapshot) {
-        let tok_s = snap.total_tok_per_sec();
+        self.push_snapshot_at(Instant::now(), snap);
+    }
+
+    pub fn push_snapshot_at(&mut self, now: Instant, snap: &StatusSnapshot) {
+        let tok_s = {
+            let v = snap.total_tok_per_sec();
+            if v.is_finite() { v.max(0.0) } else { 0.0 }
+        };
+        let pf_tok_s = {
+            let v = snap.total_prefill_tok_per_sec();
+            if v.is_finite() { v.max(0.0) } else { 0.0 }
+        };
         let tok_x10 = (tok_s * 10.0).round().max(0.0) as u64;
         let active = snap.total_effective_active();
         let prefill = snap.total_inflight_prefill_tokens;
@@ -756,11 +879,42 @@ impl MetricHistory {
         if tok_s > self.peak_tok_per_sec {
             self.peak_tok_per_sec = tok_s;
         }
+        if pf_tok_s > self.peak_prefill_tok_per_sec {
+            self.peak_prefill_tok_per_sec = pf_tok_s;
+        }
         if active > self.peak_active_reqs {
             self.peak_active_reqs = active;
         }
         if prefill > self.peak_inflight_prefill {
             self.peak_inflight_prefill = prefill;
+        }
+
+        let origin = *self.start.get_or_insert(now);
+        let mut elapsed = now.saturating_duration_since(origin).as_secs_f64();
+        if let Some(&(last_t, _)) = self.graph_points.back()
+            && elapsed < last_t
+        {
+            elapsed = last_t;
+        }
+        self.graph_points.push_back((
+            elapsed,
+            ActivityPoint {
+                decode_tok_s: tok_s,
+                prefill_tok_s: pf_tok_s,
+                active_reqs: active as f64,
+                inflight_prefill: prefill as f64,
+            },
+        ));
+        while self.graph_points.len() > MAX_GRAPH_POINTS {
+            self.graph_points.pop_front();
+        }
+        while self.graph_points.len() > 1
+            && self
+                .graph_points
+                .front()
+                .is_some_and(|(at, _)| elapsed - at > GRAPH_WINDOW_SECS)
+        {
+            self.graph_points.pop_front();
         }
     }
 
@@ -769,8 +923,11 @@ impl MetricHistory {
         self.active_reqs.clear();
         self.inflight_prefill.clear();
         self.peak_tok_per_sec = 0.0;
+        self.peak_prefill_tok_per_sec = 0.0;
         self.peak_active_reqs = 0;
         self.peak_inflight_prefill = 0;
+        self.start = None;
+        self.graph_points.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -1035,7 +1192,11 @@ impl TargetState {
     }
 
     pub fn apply_snapshot(&mut self, snap: StatusSnapshot) {
-        self.history.push_snapshot(&snap);
+        self.apply_snapshot_at(Instant::now(), snap);
+    }
+
+    pub fn apply_snapshot_at(&mut self, now: Instant, snap: StatusSnapshot) {
+        self.history.push_snapshot_at(now, &snap);
         let still_exists = self
             .selected_backend_id
             .as_deref()
@@ -1062,6 +1223,7 @@ pub struct TopApp {
     pub interval_ms: u64,
     pub no_color: bool,
     pub theme: TopTheme,
+    pub activity_style: ActivityStyle,
     pub paused: bool,
     pub compact_mode: bool,
     pub sort_mode: SortMode,
@@ -1111,6 +1273,7 @@ impl TopApp {
             interval_ms: clamp_interval_ms(interval_ms),
             no_color,
             theme: TopTheme::default(),
+            activity_style: ActivityStyle::default(),
             paused: false,
             compact_mode: false,
             sort_mode: SortMode::Config,
@@ -1335,9 +1498,17 @@ impl TopApp {
         self.apply_snapshot_for(self.active_target, snap);
     }
 
+    pub fn apply_snapshot_at(&mut self, now: Instant, snap: StatusSnapshot) {
+        self.apply_snapshot_for_at(self.active_target, now, snap);
+    }
+
     pub fn apply_snapshot_for(&mut self, idx: usize, snap: StatusSnapshot) {
+        self.apply_snapshot_for_at(idx, Instant::now(), snap);
+    }
+
+    pub fn apply_snapshot_for_at(&mut self, idx: usize, now: Instant, snap: StatusSnapshot) {
         if let Some(slot) = self.targets.get_mut(idx) {
-            slot.apply_snapshot(snap);
+            slot.apply_snapshot_at(now, snap);
             if idx == self.active_target {
                 self.load_active_from_slot();
             }
@@ -1492,6 +1663,9 @@ impl TopApp {
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 self.sort_mode = self.sort_mode.next();
+            }
+            KeyCode::Char('g') | KeyCode::Char('G') => {
+                self.activity_style = self.activity_style.toggle();
             }
             KeyCode::Char('t') | KeyCode::Char('T') => {
                 self.theme = self.theme.next();

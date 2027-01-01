@@ -29,6 +29,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::task::JoinHandle;
 
+use crate::adapters::{extract_adapter_request_info, is_adapter_endpoint};
 use crate::config::{IrisFileConfig, ReloadFallbacks};
 use crate::metrics::{
     HealthState, HttpClient, aggregate_json_metrics_with_healthy_count,
@@ -37,8 +38,8 @@ use crate::metrics::{
 };
 use crate::prefix::is_valid_response_id;
 use crate::router::{
-    ProxyBodyPrep, ReloadSummary, RequestLease, Router, prepare_proxy_request,
-    rewrite_json_model_in_place,
+    ProxyBodyPrep, ReloadSummary, RequestLease, Router, prepare_adapter_json_request,
+    prepare_proxy_request, rewrite_json_model_in_place,
 };
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
@@ -749,7 +750,7 @@ impl Body for TrackedBody {
 /// HTTP/2 (`h2c`) gRPC streams (with trailers), and local JSON/text payloads.
 pub enum ProxyBody {
     Full(Option<Bytes>),
-    Stream(TrackedBody),
+    Stream(Box<TrackedBody>),
     Grpc(Box<crate::grpc::GrpcResponseBody>),
 }
 
@@ -780,7 +781,7 @@ impl Body for ProxyBody {
                 Some(data) => Poll::Ready(Some(Ok(Frame::data(data)))),
                 None => Poll::Ready(None),
             },
-            ProxyBody::Stream(tracked) => Pin::new(tracked).poll_frame(cx),
+            ProxyBody::Stream(tracked) => Pin::new(&mut **tracked).poll_frame(cx),
             ProxyBody::Grpc(grpc) => Pin::new(&mut **grpc).poll_frame(cx),
         }
     }
@@ -1054,6 +1055,7 @@ async fn handle_request(
             &format!("Unknown admin endpoint: {method} {path}"),
         ),
         (&Method::GET, "/v1/models") => handle_models(state).await,
+        (&Method::GET, "/v1/adapters") => handle_adapters(state).await,
         (&Method::POST, "/v1/chat/completions")
         | (&Method::POST, "/v1/completions")
         | (&Method::POST, "/v1/responses") => {
@@ -1513,6 +1515,119 @@ async fn handle_models(state: Arc<ProxyState>) -> Response<ProxyBody> {
     )
 }
 
+async fn handle_adapters(state: Arc<ProxyState>) -> Response<ProxyBody> {
+    let any_polled_or_supported = state.router.backends().iter().any(|b| {
+        !b.is_draining()
+            && (b.telemetry.last_scrape_unix_ms() > 0 || b.telemetry.adapters_cache().supported)
+    });
+    if !any_polled_or_supported {
+        state.poll_all_once(true).await;
+    }
+
+    let mut chosen: Vec<&Arc<crate::router::BackendNode>> = state
+        .router
+        .backends()
+        .iter()
+        .filter(|b| b.telemetry.health() == HealthState::Healthy && !b.is_draining())
+        .collect();
+    if chosen.is_empty() {
+        chosen = state
+            .router
+            .backends()
+            .iter()
+            .filter(|b| b.telemetry.health() == HealthState::Sleeping && !b.is_draining())
+            .collect();
+    }
+    if chosen.is_empty() {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "No healthy backends available for /v1/adapters",
+        );
+    }
+
+    let mut merged: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut backends_by_core: HashMap<String, Vec<String>> = HashMap::new();
+    let mut active_cohort_map: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut active_by_backend = serde_json::Map::new();
+
+    for backend in &chosen {
+        let cache = backend.telemetry.adapters_cache();
+        if !cache.supported {
+            continue;
+        }
+        active_by_backend.insert(
+            backend.id.clone(),
+            serde_json::to_value(&cache.active_cohort_raw)
+                .unwrap_or_else(|_| serde_json::Value::Array(Vec::new())),
+        );
+        for ac in &cache.active_cohort_raw {
+            active_cohort_map
+                .entry(ac.core_id.clone())
+                .or_insert_with(|| serde_json::to_value(ac).unwrap_or(serde_json::Value::Null));
+        }
+        for desc in &cache.descriptors {
+            backends_by_core
+                .entry(desc.core_id.clone())
+                .or_default()
+                .push(backend.id.clone());
+            if let Some(existing) = merged.get_mut(&desc.core_id) {
+                if let Some(obj) = existing.as_object_mut() {
+                    if desc.loaded {
+                        obj.insert("loaded".to_owned(), serde_json::Value::Bool(true));
+                    }
+                    if desc.active {
+                        obj.insert("active".to_owned(), serde_json::Value::Bool(true));
+                        if obj
+                            .get("active_scale")
+                            .is_none_or(serde_json::Value::is_null)
+                            && let Some(sc) = desc.active_scale
+                        {
+                            obj.insert("active_scale".to_owned(), serde_json::json!(sc));
+                        }
+                    }
+                }
+            } else if let Ok(val) = serde_json::to_value(desc) {
+                merged.insert(desc.core_id.clone(), val);
+            }
+        }
+    }
+
+    let mut data: Vec<serde_json::Value> = merged
+        .into_iter()
+        .map(|(core_id, mut val)| {
+            if let Some(obj) = val.as_object_mut()
+                && let Some(b_list) = backends_by_core.remove(&core_id)
+            {
+                obj.insert("backends".to_owned(), serde_json::json!(b_list));
+            }
+            val
+        })
+        .collect();
+    data.sort_by(|a, b| {
+        let aid = a.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let bid = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let acore = a.get("core_id").and_then(|v| v.as_str()).unwrap_or("");
+        let bcore = b.get("core_id").and_then(|v| v.as_str()).unwrap_or("");
+        aid.cmp(bid).then_with(|| acore.cmp(bcore))
+    });
+
+    let mut active_cohort: Vec<(String, serde_json::Value)> =
+        active_cohort_map.into_iter().collect();
+    active_cohort.sort_by(|a, b| a.0.cmp(&b.0));
+    let active_list: Vec<serde_json::Value> = active_cohort.into_iter().map(|(_, v)| v).collect();
+
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "object": "list",
+            "data": data,
+            "active_cohort": active_list,
+            "active_cohorts_by_backend": active_by_backend,
+        }),
+    )
+}
+
 async fn handle_routed_proxy(
     state: Arc<ProxyState>,
     req: Request<Incoming>,
@@ -1537,11 +1652,60 @@ async fn handle_routed_proxy(
     };
 
     let router_cfg = state.router.config();
-    let (body_bytes, base_body_rewritten, mut deferred_alias, analysis) =
-        if parts.method == Method::POST && !raw_body_bytes.is_empty() {
+    let path_str = parts.uri.path();
+    let is_create_response = parts.method == Method::POST && path_str == "/v1/responses";
+    let response_item_path = parse_response_item_path(path_str);
+    let is_adapter_post = parts.method == Method::POST && is_adapter_endpoint(path_str);
+    let (body_bytes, base_body_rewritten, mut deferred_alias, analysis, adapter_req_info) =
+        if is_adapter_post && !raw_body_bytes.is_empty() {
+            let req_ct = parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok());
+            let req_non_identity_enc = parts.headers.get_all(CONTENT_ENCODING).iter().any(|v| {
+                v.to_str()
+                    .map(|enc| !enc.trim().eq_ignore_ascii_case("identity"))
+                    .unwrap_or(true)
+            });
+            let req_is_multipart = req_ct
+                .and_then(|ct| ct.split(';').next())
+                .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"));
+            if req_non_identity_enc {
+                (raw_body_bytes, false, None, None, None)
+            } else if req_is_multipart {
+                let info = extract_adapter_request_info(path_str, req_ct, false, &raw_body_bytes);
+                (raw_body_bytes, false, None, None, info)
+            } else {
+                let (prep, info) =
+                    prepare_adapter_json_request(&raw_body_bytes, &router_cfg.aliases);
+                match prep {
+                    ProxyBodyPrep::Passthrough { analysis } => {
+                        (raw_body_bytes, false, None, analysis, info)
+                    }
+                    ProxyBodyPrep::SingleTarget { body, analysis } => {
+                        (body, true, None, analysis, info)
+                    }
+                    ProxyBodyPrep::MultiTarget {
+                        alias,
+                        deferred_json,
+                        analysis,
+                    } => (
+                        raw_body_bytes,
+                        true,
+                        Some((alias.clone(), deferred_json)),
+                        analysis,
+                        info,
+                    ),
+                }
+            }
+        } else if parts.method == Method::POST && !raw_body_bytes.is_empty() {
             match prepare_proxy_request(&raw_body_bytes, &router_cfg.aliases, extract_prefix) {
-                ProxyBodyPrep::Passthrough { analysis } => (raw_body_bytes, false, None, analysis),
-                ProxyBodyPrep::SingleTarget { body, analysis } => (body, true, None, analysis),
+                ProxyBodyPrep::Passthrough { analysis } => {
+                    (raw_body_bytes, false, None, analysis, None)
+                }
+                ProxyBodyPrep::SingleTarget { body, analysis } => {
+                    (body, true, None, analysis, None)
+                }
                 ProxyBodyPrep::MultiTarget {
                     alias,
                     deferred_json,
@@ -1551,15 +1715,12 @@ async fn handle_routed_proxy(
                     true,
                     Some((alias.clone(), deferred_json)),
                     analysis,
+                    None,
                 ),
             }
         } else {
-            (raw_body_bytes, false, None, None)
+            (raw_body_bytes, false, None, None, None)
         };
-
-    let path_str = parts.uri.path();
-    let is_create_response = parts.method == Method::POST && path_str == "/v1/responses";
-    let response_item_path = parse_response_item_path(path_str);
     let path_and_query = parts
         .uri
         .path_and_query()
@@ -1570,8 +1731,12 @@ async fn handle_routed_proxy(
     let mut exclude_mask = 0u64;
 
     for _ in 0..max_attempts {
-        let Some(lease) = (if let Some((resp_id, _)) = response_item_path {
+        let Some(mut lease) = (if let Some((resp_id, _)) = response_item_path {
             state.router.acquire_for_response_id(resp_id, exclude_mask)
+        } else if let Some(ref adapter_info) = adapter_req_info {
+            state
+                .router
+                .acquire_for_adapters(adapter_info, exclude_mask)
         } else {
             state.router.acquire(analysis.clone(), exclude_mask)
         }) else {
@@ -1627,6 +1792,7 @@ async fn handle_routed_proxy(
         let up_req = match up_builder.body(Full::new(attempt_body)) {
             Ok(r) => r,
             Err(err) => {
+                lease.rollback_optimistic_cohort();
                 lease.mark_completed();
                 return attach_request_id(
                     json_error(
@@ -1646,6 +1812,9 @@ async fn handle_routed_proxy(
                 let backend_id = lease.backend().id.clone();
                 let reason_str = lease.reason().as_str();
                 let (up_parts, up_body) = up_resp.into_parts();
+                if !up_parts.status.is_success() {
+                    lease.rollback_optimistic_cohort();
+                }
                 let resp_dynamic_hop = collect_connection_headers(&up_parts.headers);
 
                 let mut resp_builder = Response::builder().status(up_parts.status);
@@ -1716,12 +1885,13 @@ async fn handle_routed_proxy(
                     sniffer,
                 };
                 return resp_builder
-                    .body(ProxyBody::Stream(tracked))
+                    .body(ProxyBody::Stream(Box::new(tracked)))
                     .unwrap_or_else(|_| empty_error(StatusCode::INTERNAL_SERVER_ERROR));
             }
             Err(_) => {
-                // Connection / send failure before response headers: mark backend unhealthy
-                // immediately and fail over cleanly to another healthy replica.
+                // Connection / send failure before response headers: roll back any optimistic
+                // adapter cohort, mark backend unhealthy immediately, and fail over cleanly.
+                lease.rollback_optimistic_cohort();
                 lease
                     .backend()
                     .errors_total

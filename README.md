@@ -6,11 +6,12 @@ A lean, pure-Rust, HyperFlare-native prefix-aware and Soft-PD (Prefill-Decode is
 
 ## Features
 
-- **Prefix-Sticky + Soft-PD scheduling:** Chained 256-byte BLAKE3 prefix blocks + multi-turn anchors (zero-copy base64 image hashing, single-pass JSON), TTFT prefill release, weighted heterogeneous tiers (`weight=W`), `--shared-selene` spillover, and Selene intake backpressure avoidance.
+- **Prefix-Sticky + Soft-PD & Disaggregated PD scheduling:** Chained 256-byte BLAKE3 prefix blocks + multi-turn anchors (zero-copy base64 image hashing, single-pass JSON), TTFT prefill release, weighted heterogeneous tiers (`weight=W`), automatic shared-Selene pool grouping via `GET /v1/model/info` (`flare.selene.scope_id`), disaggregated Decode awareness (relaxes Soft-PD on healthy remote-prefill nodes and penalizes `strict_failed` / `fallback` handoffs), and Selene intake backpressure avoidance.
+- **Hot-load adapter cohort-sticky routing:** Polls `GET /v1/adapters` (and serves merged `/v1/adapters`), canonicalizes JSON & `multipart/form-data` `"adapters"` cohorts on `/v1/images/{generations,edits}` and `/v1/videos` identically to Helios, and pins requests to replicas already patched to that VRAM cohort (avoiding full-drain weight reloads).
 - **Auto restart recovery & adaptive KV feedback:** Detects upstream `flare` restarts (`flare_uptime_seconds` or monotonic counter drops), auto-clears only that backend's prefix LRU, `/v1/responses` pins, and `ContinuationService` pins and refreshes `/v1/models`, and dials down prefix stickiness (`0.35×`) under KV eviction thrash (`>90%` KV).
 - **Zero-copy HTTP/1.1 + HTTP/2 (`h2c`) gRPC + SSE & browser compat:** Automatic pre-response failover, merged `/v1/models` (summed `flare.max_concurrency`), bounded LRU replica pinning for `/v1/responses` (`previous_response_id` + `GET`/`DELETE`/`cancel`/`input_items`) and `flare code` gRPC (`/flare.continuations.v1.ContinuationService/*`, including streaming `Append` and bidirectional `Session`), strips browser `Origin` / `Sec-Fetch-*` headers for Helios `v0.7.10+`, graceful `SIGTERM` stream draining (`--shutdown-timeout-ms`), end-to-end `x-request-id` tracing, and `x-iris-backend` / `x-iris-reason` headers.
 - **Model aliases & live ops:** Single, multi-target (`|`), and wildcard (`*`) aliases with default `core_parameters`; opt-in fail-closed admin drain/undrain (`--admin-listen` / `--admin-token-file` / `IRIS_ADMIN_TOKEN`); declarative `--config iris.json` with atomic `SIGHUP` / `POST /admin/reload`.
-- **Full Flare `/metrics` aggregation & `iris top`:** Aggregated Prometheus & JSON (`?format=json`) metrics plus an interactive multi-cluster TUI with 1-key node drain/undrain and selectable themes.
+- **Full Flare `/metrics` aggregation & `iris top`:** Aggregated Prometheus & JSON (`?format=json`) metrics plus an interactive multi-cluster TUI with 1-key node drain/undrain, selectable themes, and toggleable HyperFlare-style Braille activity graphs (`g`).
 
 ## Install
 
@@ -18,7 +19,7 @@ Download verified prebuilt binaries (`x86_64` & `aarch64` Linux full/headless bu
 
 ```bash
 ARCH=$(uname -m)
-curl -fsSL "https://github.com/FujitsuPolycom/iris/releases/download/v0.9.0/iris-v0.9.0-${ARCH}-unknown-linux-gnu.tar.gz" \
+curl -fsSL "https://github.com/FujitsuPolycom/iris/releases/download/v0.10.0/iris-v0.10.0-${ARCH}-unknown-linux-gnu.tar.gz" \
   | tar -xz -C /tmp iris
 sudo install -m 0755 /tmp/iris /usr/local/bin/iris && rm -f /tmp/iris
 ```
@@ -77,7 +78,7 @@ Declarative JSON config (`iris --config iris.json`) supports live reload via `ki
 | `--connect-timeout-ms` / `--shutdown-timeout-ms` | `5000` / `30000` | Upstream connect timeout / graceful `SIGTERM` drain window |
 | `--max-body-bytes` / `--unhealthy-threshold` | `256 MiB` / `3` | Request body limit / consecutive failed probes before unhealthy |
 
-- **Proxy:** `POST /v1/{chat/completions,completions,responses}`, `* /v1/*`, `POST /flare.continuations.v1.ContinuationService/*` (`h2c` HTTP/2 gRPC; multi-backend `Session` routes on Frame 1 or `x-iris-continuation-id` metadata, optional `x-iris-model` for unpinned RPCs), `GET /v1/models`, `GET /health[z]`, `GET /status`, `GET /metrics[?format=json]`
+- **Proxy:** `POST /v1/{chat/completions,completions,responses}`, `POST /v1/{images/generations,images/edits,videos}`, `* /v1/*`, `POST /flare.continuations.v1.ContinuationService/*` (`h2c` HTTP/2 gRPC; multi-backend `Session` routes on Frame 1 or `x-iris-continuation-id` metadata, optional `x-iris-model` for unpinned RPCs), `GET /v1/{models,adapters}`, `GET /health[z]`, `GET /status`, `GET /metrics[?format=json]`
 - **Admin (opt-in, TLS-free — bind loopback or front with SSH/Tailscale/TLS):** `GET /admin/backends`, `POST /admin/backends/{id}/drain[?clear_prefix=true]`, `POST /admin/backends/{id}/undrain`, `POST /admin/reload`
 
 ## Live Dashboard (`iris top`)
@@ -94,6 +95,7 @@ iris top http://192.0.2.10:8055 --once --no-color
 | Flag / Key | Behavior |
 | --- | --- |
 | `--theme <NAME>` / `t` | Cycle & persist color theme: `slate` *(default)*, `nord`, `amber`, `mono`, `prism` (`--theme` > `IRIS_THEME` > saved `top.json`) |
+| `--activity-style` / `g` | Toggle & persist `Live Activity` style: `bars` *(sparklines)* or `graphs` *(HyperFlare Braille 120s charts)* (`--activity-style` > `IRIS_ACTIVITY_STYLE` > `top.json`) |
 | `--admin-token-file` | Bearer token file for `d`/`D` (`IRIS_ADMIN_TOKEN` > flag > `IRIS_ADMIN_TOKEN_FILE`) |
 | `--interval-ms` / `--once` / `--no-color` | Poll rate (`100..=10000` ms, default `250`), single-frame stdout dump, monochrome |
 | `↑`/`↓` · `j`/`k` · `d` · `D` | Select backend (`▸`) · toggle OFF (`drain`) / ON (`undrain`) · drain + clear prefix LRU |

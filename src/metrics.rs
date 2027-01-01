@@ -12,6 +12,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
+use crate::adapters::AdaptersCache;
 use crate::router::{BackendNode, Router};
 
 pub type HttpClient = Client<HttpConnector, Full<Bytes>>;
@@ -37,7 +38,58 @@ impl HealthState {
     }
 }
 
-/// Exact verified `flare 0.8.0` Prometheus gauges and counters.
+/// Selene pool scope metadata advertised by Helios `GET /v1/model/info` (`data[0].flare.selene`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeleneScopeInfo {
+    pub attached: bool,
+    pub ready: bool,
+    pub scope_id: Option<String>,
+    pub offload_identity: Option<String>,
+    pub compression: Option<String>,
+}
+
+impl SeleneScopeInfo {
+    /// Return the active shared-Selene scope identifier when the pool is attached and ready.
+    pub fn ready_scope_id(&self) -> Option<&str> {
+        if !self.attached || !self.ready {
+            return None;
+        }
+        self.scope_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// Extract `data[0].flare.selene` from a Helios `GET /v1/model/info` JSON response.
+pub fn parse_selene_scope_info(payload: &serde_json::Value) -> Option<SeleneScopeInfo> {
+    let selene = payload
+        .get("data")?
+        .as_array()?
+        .first()?
+        .get("flare")?
+        .get("selene")?;
+    if !selene.is_object() {
+        return None;
+    }
+    let mut info: SeleneScopeInfo = serde_json::from_value(selene.clone()).ok()?;
+    info.scope_id = info
+        .scope_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    info.offload_identity = info
+        .offload_identity
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(info)
+}
+
+/// Exact verified `flare` Prometheus gauges and counters (including Disaggregated PD handoff metrics).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FlareMetrics {
@@ -69,6 +121,16 @@ pub struct FlareMetrics {
     pub cache_reused_tokens_total: u64,
     pub host_cache_inbound_waiting: u64,
     pub host_cache_pool_refusal_drops_total: u64,
+    pub handoff_restore_hit_total: u64,
+    pub handoff_restore_gpu_resident_total: u64,
+    pub handoff_restore_fallback_total: u64,
+    pub handoff_restore_strict_failed_total: u64,
+    pub handoff_fallback_rpc_failed_total: u64,
+    pub handoff_fallback_claim_failed_total: u64,
+    pub handoff_fallback_scope_mismatch_total: u64,
+    pub handoff_fallback_unsupported_media_total: u64,
+    pub handoff_rpc_seconds_sum: f64,
+    pub handoff_rpc_seconds_count: u64,
 }
 
 /// Hand-rolled, zero-regex, zero-allocation Prometheus text exposition parser
@@ -81,7 +143,7 @@ pub fn parse_flare_metrics(body: &str) -> FlareMetrics {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((name, val)) = parse_prom_line(line) else {
+        let Some((name, full_key, _, val)) = parse_prom_sample_full(line) else {
             continue;
         };
         if !val.is_finite() {
@@ -191,6 +253,66 @@ pub fn parse_flare_metrics(body: &str) -> FlareMetrics {
                     .host_cache_pool_refusal_drops_total
                     .saturating_add(float_to_u64(val));
             }
+            "flare_handoff_restore_total" => {
+                m.scraped = true;
+                match prom_label_value(full_key, "outcome") {
+                    Some("hit") => {
+                        m.handoff_restore_hit_total = m
+                            .handoff_restore_hit_total
+                            .saturating_add(float_to_u64(val));
+                    }
+                    Some("gpu_resident") => {
+                        m.handoff_restore_gpu_resident_total = m
+                            .handoff_restore_gpu_resident_total
+                            .saturating_add(float_to_u64(val));
+                    }
+                    Some("fallback") => {
+                        m.handoff_restore_fallback_total = m
+                            .handoff_restore_fallback_total
+                            .saturating_add(float_to_u64(val));
+                    }
+                    Some("strict_failed") => {
+                        m.handoff_restore_strict_failed_total = m
+                            .handoff_restore_strict_failed_total
+                            .saturating_add(float_to_u64(val));
+                    }
+                    _ => {}
+                }
+            }
+            "flare_handoff_fallback_total" => {
+                m.scraped = true;
+                match prom_label_value(full_key, "reason") {
+                    Some("rpc_failed") => {
+                        m.handoff_fallback_rpc_failed_total = m
+                            .handoff_fallback_rpc_failed_total
+                            .saturating_add(float_to_u64(val));
+                    }
+                    Some("claim_failed") => {
+                        m.handoff_fallback_claim_failed_total = m
+                            .handoff_fallback_claim_failed_total
+                            .saturating_add(float_to_u64(val));
+                    }
+                    Some("scope_mismatch") => {
+                        m.handoff_fallback_scope_mismatch_total = m
+                            .handoff_fallback_scope_mismatch_total
+                            .saturating_add(float_to_u64(val));
+                    }
+                    Some("unsupported_media") => {
+                        m.handoff_fallback_unsupported_media_total = m
+                            .handoff_fallback_unsupported_media_total
+                            .saturating_add(float_to_u64(val));
+                    }
+                    _ => {}
+                }
+            }
+            "flare_handoff_rpc_seconds_sum" => {
+                m.scraped = true;
+                m.handoff_rpc_seconds_sum = if val > 0.0 { val } else { 0.0 };
+            }
+            "flare_handoff_rpc_seconds_count" => {
+                m.scraped = true;
+                m.handoff_rpc_seconds_count = float_to_u64(val);
+            }
             _ => {}
         }
     }
@@ -198,11 +320,145 @@ pub fn parse_flare_metrics(body: &str) -> FlareMetrics {
     m
 }
 
-/// Parses a single Prometheus sample line into `(metric_name, value)` without allocations.
-/// Handles optional `{key="val",...}` labels (including quoted braces/spaces) and optional timestamps.
-fn parse_prom_line(line: &str) -> Option<(&str, f64)> {
-    let (name, _, _, val) = parse_prom_sample_full(line)?;
-    Some((name, val))
+/// Extract an exact unescaped label value from a Prometheus series key (`name{k="v",...}`).
+fn prom_label_value<'a>(series_key: &'a str, target: &str) -> Option<&'a str> {
+    let start = series_key.find('{')? + 1;
+    let end = series_key.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let inner = &series_key[start..end];
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b',') {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && !matches!(bytes[i], b'=' | b' ' | b'\t' | b',') {
+            i += 1;
+        }
+        let key = &inner[k_start..i];
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            break;
+        }
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            break;
+        }
+        i += 1;
+        let v_start = i;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                let val = &inner[v_start..i];
+                i += 1;
+                if key == target {
+                    return Some(val);
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn prom_bucket_le_order(series_key: &str) -> f64 {
+    match prom_label_value(series_key, "le") {
+        Some("+Inf") => f64::INFINITY,
+        Some(raw) => raw.parse::<f64>().unwrap_or(f64::INFINITY),
+        None => f64::INFINITY,
+    }
+}
+
+/// Canonical histogram bucket series identity excluding the `le` label so multi-label
+/// histograms never interleave or cross-contaminate bucket coverage checks.
+fn prom_bucket_group_key(series_key: &str) -> String {
+    let Some(open) = series_key.find('{') else {
+        return series_key.to_owned();
+    };
+    let Some(close) = series_key.rfind('}') else {
+        return series_key.to_owned();
+    };
+    if close <= open {
+        return series_key.to_owned();
+    }
+    let name = &series_key[..open];
+    let inner = &series_key[open + 1..close];
+    let bytes = inner.as_bytes();
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b',') {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && !matches!(bytes[i], b'=' | b' ' | b'\t' | b',') {
+            i += 1;
+        }
+        let k = &inner[k_start..i];
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            break;
+        }
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            break;
+        }
+        i += 1;
+        let v_start = i;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                let v = &inner[v_start..i];
+                i += 1;
+                if k != "le" {
+                    pairs.push((k, v));
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
+    pairs.sort_unstable();
+    let mut out = String::with_capacity(series_key.len());
+    out.push_str(name);
+    if !pairs.is_empty() {
+        out.push('{');
+        for (idx, (k, v)) in pairs.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(k);
+            out.push_str("=\"");
+            out.push_str(v);
+            out.push('"');
+        }
+        out.push('}');
+    }
+    out
 }
 
 /// Parses a single Prometheus sample line into `(metric_name, full_series_key, raw_value, value_f64)`.
@@ -450,8 +706,12 @@ pub fn aggregate_prometheus_metrics_with_healthy_count(
     let mut reserved_kv_pages_sum = 0.0f64;
     let mut has_total_kv_pages = false;
     let mut total_kv_pages_sum = 0.0f64;
+    let mut hist_group_backends: HashMap<String, usize> = HashMap::new();
+    let mut bucket_key_backends: HashMap<String, usize> = HashMap::new();
 
     for (idx, &(_backend_id, raw)) in samples.iter().enumerate() {
+        let mut seen_hist_groups: HashSet<String> = HashSet::new();
+        let mut seen_bucket_keys: HashSet<String> = HashSet::new();
         for raw_line in raw.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -463,6 +723,15 @@ pub fn aggregate_prometheus_metrics_with_healthy_count(
             let family = resolve_family(name, &compound_families);
             if is_router_owned_metric(name) || is_router_owned_metric(family) {
                 continue;
+            }
+            if name.ends_with("_bucket") && compound_families.contains(family) {
+                let group = prom_bucket_group_key(key);
+                if seen_hist_groups.insert(group.clone()) {
+                    *hist_group_backends.entry(group).or_insert(0) += 1;
+                }
+                if seen_bucket_keys.insert(key.to_owned()) {
+                    *bucket_key_backends.entry(key.to_owned()).or_insert(0) += 1;
+                }
             }
 
             // Capture cross-metric inputs for semantic ratio/weighted/logical aggregations.
@@ -524,23 +793,52 @@ pub fn aggregate_prometheus_metrics_with_healthy_count(
             continue;
         };
 
-        // Ensure histogram/summary `_bucket` lines always precede `_sum` and `_count`.
+        // Ensure histogram/summary `_bucket` lines always precede `_sum` and `_count`,
+        // group by non-`le` labels, and sort `_bucket` lines numerically by `le` (`+Inf` last).
         if compound_families.contains(family) {
-            keys.sort_by_key(|k| {
-                let mname = k.split('{').next().unwrap_or(k.as_str());
-                if mname.ends_with("_bucket") {
-                    0u8
-                } else if mname.ends_with("_sum") {
-                    2u8
-                } else if mname.ends_with("_count") {
-                    3u8
-                } else {
-                    1u8
-                }
+            keys.sort_by(|a, b| {
+                let rank = |k: &str| -> u8 {
+                    let mname = k.split('{').next().unwrap_or(k);
+                    if mname.ends_with("_bucket") {
+                        0
+                    } else if mname.ends_with("_sum") {
+                        2
+                    } else if mname.ends_with("_count") {
+                        3
+                    } else {
+                        1
+                    }
+                };
+                let ra = rank(a);
+                let rb = rank(b);
+                ra.cmp(&rb).then_with(|| {
+                    if ra == 0 {
+                        prom_bucket_group_key(a)
+                            .cmp(&prom_bucket_group_key(b))
+                            .then_with(|| {
+                                prom_bucket_le_order(a).total_cmp(&prom_bucket_le_order(b))
+                            })
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
             });
         }
 
         for key in keys.iter() {
+            if compound_families.contains(family) {
+                let mname = key.split('{').next().unwrap_or(key);
+                if mname.ends_with("_bucket") && prom_bucket_le_order(key).is_finite() {
+                    let group = prom_bucket_group_key(key);
+                    let group_cnt = hist_group_backends.get(&group).copied().unwrap_or(1);
+                    let key_cnt = bucket_key_backends.get(key).copied().unwrap_or(0);
+                    // Drop partial-coverage finite `le` bounds on mixed-version fleets so
+                    // aggregated cumulative buckets remain strictly monotonic for `histogram_quantile()`.
+                    if key_cnt < group_cnt {
+                        continue;
+                    }
+                }
+            }
             let Some(acc) = series_acc.get(key) else {
                 continue;
             };
@@ -883,6 +1181,10 @@ pub struct TelemetrySnapshot {
     pub max_concurrency: usize,
     pub recent_preemptions: u64,
     pub recent_host_cache_refusals: u64,
+    pub recent_handoff_fallbacks: u64,
+    pub recent_handoff_strict_failures: u64,
+    pub handoff_rpc_avg_ms: f64,
+    pub disaggregated_decode: bool,
     pub completions_total: u64,
     pub scrape_completions_baseline: u64,
     pub external_active_requests: u64,
@@ -900,6 +1202,9 @@ struct RateUpdate {
     decode_tps: f64,
     prefill_tps: f64,
     reused_tps: f64,
+    handoff_rpc_avg_ms: f64,
+    recent_handoff_fallbacks: u64,
+    recent_handoff_strict_failures: u64,
     recent_cache_hit_ratio: Option<f64>,
     kv_eviction_pressure: bool,
     restarted: bool,
@@ -920,10 +1225,22 @@ struct TokenRateState {
     last_cache_hits_total: u64,
     last_cache_lookups_total: u64,
     last_cached_kv_tokens: u64,
+    last_handoff_restore_hit_total: u64,
+    last_handoff_restore_gpu_resident_total: u64,
+    last_handoff_restore_fallback_total: u64,
+    last_handoff_restore_strict_failed_total: u64,
+    last_handoff_fallback_unsupported_media_total: u64,
+    last_handoff_rpc_sum: f64,
+    last_handoff_rpc_count: u64,
     last_uptime_seconds: Option<f64>,
     ewma_decode_tps: f64,
     ewma_prefill_tps: f64,
     ewma_reused_tps: f64,
+    ewma_handoff_rpc_ms: f64,
+    recent_handoff_fallbacks: u64,
+    handoff_fallback_hold_ticks: u8,
+    recent_handoff_strict_failures: u64,
+    handoff_strict_hold_ticks: u8,
     pending_cache_lookups: u64,
     pending_cache_hits: u64,
     recent_cache_hit_ratio: Option<f64>,
@@ -939,6 +1256,7 @@ impl TokenRateState {
         const RECENT_HIT_STALE_SECS: f64 = 30.0;
         const MIN_EVICTION_DROP_TOKENS: u64 = 4_096;
         const EVICTION_HOLD_TICKS: u8 = 3;
+        const HANDOFF_ERROR_HOLD_TICKS: u8 = 12;
 
         let cur_uptime = if m.uptime_observed || m.uptime_seconds > 0.0 {
             Some(clean_f64(m.uptime_seconds))
@@ -953,7 +1271,15 @@ impl TokenRateState {
             || m.cache_lookups_total < self.last_cache_lookups_total
             || m.cache_hits_total < self.last_cache_hits_total
             || m.generated_tokens_total < self.last_generated_total
-            || m.prefill_tokens_total < self.last_prefill_total;
+            || m.prefill_tokens_total < self.last_prefill_total
+            || m.handoff_rpc_seconds_count < self.last_handoff_rpc_count
+            || m.handoff_restore_hit_total < self.last_handoff_restore_hit_total
+            || m.handoff_restore_gpu_resident_total < self.last_handoff_restore_gpu_resident_total
+            || m.handoff_restore_fallback_total < self.last_handoff_restore_fallback_total
+            || m.handoff_restore_strict_failed_total
+                < self.last_handoff_restore_strict_failed_total
+            || m.handoff_fallback_unsupported_media_total
+                < self.last_handoff_fallback_unsupported_media_total;
         let restarted = self.has_baseline && (uptime_dropped || counter_dropped);
 
         if restarted {
@@ -967,10 +1293,23 @@ impl TokenRateState {
             self.last_cache_hits_total = m.cache_hits_total;
             self.last_cache_lookups_total = m.cache_lookups_total;
             self.last_cached_kv_tokens = m.cached_kv_tokens;
+            self.last_handoff_restore_hit_total = m.handoff_restore_hit_total;
+            self.last_handoff_restore_gpu_resident_total = m.handoff_restore_gpu_resident_total;
+            self.last_handoff_restore_fallback_total = m.handoff_restore_fallback_total;
+            self.last_handoff_restore_strict_failed_total = m.handoff_restore_strict_failed_total;
+            self.last_handoff_fallback_unsupported_media_total =
+                m.handoff_fallback_unsupported_media_total;
+            self.last_handoff_rpc_sum = m.handoff_rpc_seconds_sum;
+            self.last_handoff_rpc_count = m.handoff_rpc_seconds_count;
             self.last_uptime_seconds = cur_uptime;
             self.ewma_decode_tps = 0.0;
             self.ewma_prefill_tps = 0.0;
             self.ewma_reused_tps = 0.0;
+            self.ewma_handoff_rpc_ms = 0.0;
+            self.recent_handoff_fallbacks = 0;
+            self.handoff_fallback_hold_ticks = 0;
+            self.recent_handoff_strict_failures = 0;
+            self.handoff_strict_hold_ticks = 0;
             self.pending_cache_lookups = 0;
             self.pending_cache_hits = 0;
             self.recent_cache_hit_ratio = None;
@@ -981,6 +1320,9 @@ impl TokenRateState {
                 decode_tps: 0.0,
                 prefill_tps: 0.0,
                 reused_tps: 0.0,
+                handoff_rpc_avg_ms: 0.0,
+                recent_handoff_fallbacks: 0,
+                recent_handoff_strict_failures: 0,
                 recent_cache_hit_ratio: None,
                 kv_eviction_pressure: false,
                 restarted: true,
@@ -999,22 +1341,44 @@ impl TokenRateState {
             self.last_cache_hits_total = m.cache_hits_total;
             self.last_cache_lookups_total = m.cache_lookups_total;
             self.last_cached_kv_tokens = m.cached_kv_tokens;
+            self.last_handoff_restore_hit_total = m.handoff_restore_hit_total;
+            self.last_handoff_restore_gpu_resident_total = m.handoff_restore_gpu_resident_total;
+            self.last_handoff_restore_fallback_total = m.handoff_restore_fallback_total;
+            self.last_handoff_restore_strict_failed_total = m.handoff_restore_strict_failed_total;
+            self.last_handoff_fallback_unsupported_media_total =
+                m.handoff_fallback_unsupported_media_total;
+            self.last_handoff_rpc_sum = m.handoff_rpc_seconds_sum;
+            self.last_handoff_rpc_count = m.handoff_rpc_seconds_count;
             if let Some(up) = cur_uptime {
                 self.last_uptime_seconds = Some(up);
             }
             self.ewma_decode_tps = 0.0;
             self.ewma_prefill_tps = 0.0;
             self.ewma_reused_tps = 0.0;
+            let init_handoff_ms =
+                if m.handoff_rpc_seconds_count > 0 && m.handoff_rpc_seconds_sum > 0.0 {
+                    (m.handoff_rpc_seconds_sum / m.handoff_rpc_seconds_count as f64) * 1000.0
+                } else {
+                    0.0
+                };
+            self.ewma_handoff_rpc_ms = init_handoff_ms;
+            self.recent_handoff_fallbacks = 0;
+            self.handoff_fallback_hold_ticks = 0;
+            self.recent_handoff_strict_failures = 0;
+            self.handoff_strict_hold_ticks = 0;
             self.pending_cache_lookups = 0;
             self.pending_cache_hits = 0;
             self.recent_cache_hit_ratio = None;
             self.kv_eviction_pressure = false;
             self.eviction_hold_ticks = 0;
             return RateUpdate {
-                updated_rates: recovering_from_outage,
+                updated_rates: recovering_from_outage || init_handoff_ms > 0.0,
                 decode_tps: 0.0,
                 prefill_tps: 0.0,
                 reused_tps: 0.0,
+                handoff_rpc_avg_ms: init_handoff_ms,
+                recent_handoff_fallbacks: 0,
+                recent_handoff_strict_failures: 0,
                 recent_cache_hit_ratio: None,
                 kv_eviction_pressure: false,
                 restarted: false,
@@ -1028,6 +1392,9 @@ impl TokenRateState {
                 decode_tps: self.ewma_decode_tps,
                 prefill_tps: self.ewma_prefill_tps,
                 reused_tps: self.ewma_reused_tps,
+                handoff_rpc_avg_ms: self.ewma_handoff_rpc_ms,
+                recent_handoff_fallbacks: self.recent_handoff_fallbacks,
+                recent_handoff_strict_failures: self.recent_handoff_strict_failures,
                 recent_cache_hit_ratio: self.recent_cache_hit_ratio,
                 kv_eviction_pressure: self.kv_eviction_pressure,
                 restarted: false,
@@ -1046,6 +1413,9 @@ impl TokenRateState {
                 decode_tps: self.ewma_decode_tps,
                 prefill_tps: self.ewma_prefill_tps,
                 reused_tps: self.ewma_reused_tps,
+                handoff_rpc_avg_ms: self.ewma_handoff_rpc_ms,
+                recent_handoff_fallbacks: self.recent_handoff_fallbacks,
+                recent_handoff_strict_failures: self.recent_handoff_strict_failures,
                 recent_cache_hit_ratio: self.recent_cache_hit_ratio,
                 kv_eviction_pressure: self.kv_eviction_pressure,
                 restarted: false,
@@ -1131,6 +1501,56 @@ impl TokenRateState {
             self.kv_eviction_pressure = false;
         }
 
+        let delta_rpc_count = m
+            .handoff_rpc_seconds_count
+            .saturating_sub(self.last_handoff_rpc_count);
+        let delta_rpc_sum = (m.handoff_rpc_seconds_sum - self.last_handoff_rpc_sum).max(0.0);
+        if delta_rpc_count > 0 && delta_rpc_sum.is_finite() {
+            let inst_ms = (delta_rpc_sum / delta_rpc_count as f64) * 1000.0;
+            self.ewma_handoff_rpc_ms = if self.ewma_handoff_rpc_ms == 0.0 {
+                inst_ms
+            } else {
+                self.ewma_handoff_rpc_ms + 0.5 * (inst_ms - self.ewma_handoff_rpc_ms)
+            };
+        }
+
+        // Track infrastructure handoff fallbacks (excluding normal VLM `unsupported_media`
+        // fallbacks) and strict failures with a multi-tick hold window so broken PD decode
+        // replicas do not flap back into rotation on the next quiet 500ms scrape.
+        let raw_fb_delta = m
+            .handoff_restore_fallback_total
+            .saturating_sub(self.last_handoff_restore_fallback_total);
+        let unsup_media_delta = m
+            .handoff_fallback_unsupported_media_total
+            .saturating_sub(self.last_handoff_fallback_unsupported_media_total);
+        let infra_fb_delta = raw_fb_delta.saturating_sub(unsup_media_delta);
+        if infra_fb_delta > 0 {
+            self.recent_handoff_fallbacks = infra_fb_delta;
+            self.handoff_fallback_hold_ticks = HANDOFF_ERROR_HOLD_TICKS;
+        } else if self.handoff_fallback_hold_ticks > 0 {
+            self.handoff_fallback_hold_ticks -= 1;
+            if self.handoff_fallback_hold_ticks == 0 {
+                self.recent_handoff_fallbacks = 0;
+            }
+        } else {
+            self.recent_handoff_fallbacks = 0;
+        }
+
+        let strict_delta = m
+            .handoff_restore_strict_failed_total
+            .saturating_sub(self.last_handoff_restore_strict_failed_total);
+        if strict_delta > 0 {
+            self.recent_handoff_strict_failures = strict_delta;
+            self.handoff_strict_hold_ticks = HANDOFF_ERROR_HOLD_TICKS;
+        } else if self.handoff_strict_hold_ticks > 0 {
+            self.handoff_strict_hold_ticks -= 1;
+            if self.handoff_strict_hold_ticks == 0 {
+                self.recent_handoff_strict_failures = 0;
+            }
+        } else {
+            self.recent_handoff_strict_failures = 0;
+        }
+
         self.last_at = Some(now);
         self.last_generated_total = m.generated_tokens_total;
         self.last_prefill_total = m.prefill_tokens_total;
@@ -1138,6 +1558,14 @@ impl TokenRateState {
         self.last_cache_hits_total = m.cache_hits_total;
         self.last_cache_lookups_total = m.cache_lookups_total;
         self.last_cached_kv_tokens = m.cached_kv_tokens;
+        self.last_handoff_restore_hit_total = m.handoff_restore_hit_total;
+        self.last_handoff_restore_gpu_resident_total = m.handoff_restore_gpu_resident_total;
+        self.last_handoff_restore_fallback_total = m.handoff_restore_fallback_total;
+        self.last_handoff_restore_strict_failed_total = m.handoff_restore_strict_failed_total;
+        self.last_handoff_fallback_unsupported_media_total =
+            m.handoff_fallback_unsupported_media_total;
+        self.last_handoff_rpc_sum = m.handoff_rpc_seconds_sum;
+        self.last_handoff_rpc_count = m.handoff_rpc_seconds_count;
         if let Some(up) = cur_uptime {
             self.last_uptime_seconds = Some(up);
         }
@@ -1150,6 +1578,9 @@ impl TokenRateState {
             decode_tps: next_decode,
             prefill_tps: next_prefill,
             reused_tps: next_reused,
+            handoff_rpc_avg_ms: self.ewma_handoff_rpc_ms,
+            recent_handoff_fallbacks: self.recent_handoff_fallbacks,
+            recent_handoff_strict_failures: self.recent_handoff_strict_failures,
             recent_cache_hit_ratio: self.recent_cache_hit_ratio,
             kv_eviction_pressure: self.kv_eviction_pressure,
             restarted: false,
@@ -1165,6 +1596,11 @@ impl TokenRateState {
         self.ewma_decode_tps = 0.0;
         self.ewma_prefill_tps = 0.0;
         self.ewma_reused_tps = 0.0;
+        self.ewma_handoff_rpc_ms = 0.0;
+        self.recent_handoff_fallbacks = 0;
+        self.handoff_fallback_hold_ticks = 0;
+        self.recent_handoff_strict_failures = 0;
+        self.handoff_strict_hold_ticks = 0;
         self.pending_cache_lookups = 0;
         self.pending_cache_hits = 0;
         self.recent_cache_hit_ratio = None;
@@ -1234,8 +1670,24 @@ pub struct AtomicTelemetry {
     host_cache_inbound_waiting: AtomicU64,
     host_cache_pool_refusal_drops_total: AtomicU64,
     recent_host_cache_refusals: AtomicU64,
+    handoff_restore_hit_total: AtomicU64,
+    handoff_restore_gpu_resident_total: AtomicU64,
+    handoff_restore_fallback_total: AtomicU64,
+    handoff_restore_strict_failed_total: AtomicU64,
+    handoff_fallback_rpc_failed_total: AtomicU64,
+    handoff_fallback_claim_failed_total: AtomicU64,
+    handoff_fallback_scope_mismatch_total: AtomicU64,
+    handoff_fallback_unsupported_media_total: AtomicU64,
+    handoff_rpc_seconds_sum_bits: AtomicU64,
+    handoff_rpc_seconds_count: AtomicU64,
+    recent_handoff_fallbacks: AtomicU64,
+    recent_handoff_strict_failures: AtomicU64,
+    handoff_rpc_avg_ms_bits: AtomicU64,
+    disaggregated_decode: AtomicBool,
     rate_state: Mutex<TokenRateState>,
     models: RwLock<ModelsCache>,
+    selene_scope: RwLock<Option<SeleneScopeInfo>>,
+    adapters: RwLock<AdaptersCache>,
     raw_prometheus: RwLock<Option<String>>,
 }
 
@@ -1292,8 +1744,24 @@ impl AtomicTelemetry {
             host_cache_inbound_waiting: AtomicU64::new(0),
             host_cache_pool_refusal_drops_total: AtomicU64::new(0),
             recent_host_cache_refusals: AtomicU64::new(0),
+            handoff_restore_hit_total: AtomicU64::new(0),
+            handoff_restore_gpu_resident_total: AtomicU64::new(0),
+            handoff_restore_fallback_total: AtomicU64::new(0),
+            handoff_restore_strict_failed_total: AtomicU64::new(0),
+            handoff_fallback_rpc_failed_total: AtomicU64::new(0),
+            handoff_fallback_claim_failed_total: AtomicU64::new(0),
+            handoff_fallback_scope_mismatch_total: AtomicU64::new(0),
+            handoff_fallback_unsupported_media_total: AtomicU64::new(0),
+            handoff_rpc_seconds_sum_bits: AtomicU64::new(0.0f64.to_bits()),
+            handoff_rpc_seconds_count: AtomicU64::new(0),
+            recent_handoff_fallbacks: AtomicU64::new(0),
+            recent_handoff_strict_failures: AtomicU64::new(0),
+            handoff_rpc_avg_ms_bits: AtomicU64::new(0.0f64.to_bits()),
+            disaggregated_decode: AtomicBool::new(false),
             rate_state: Mutex::new(TokenRateState::default()),
             models: RwLock::new(ModelsCache::default()),
+            selene_scope: RwLock::new(None),
+            adapters: RwLock::new(AdaptersCache::default()),
             raw_prometheus: RwLock::new(None),
         }
     }
@@ -1316,6 +1784,11 @@ impl AtomicTelemetry {
     #[inline]
     pub fn completions_total(&self) -> u64 {
         self.completions_total.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn last_scrape_unix_ms(&self) -> u64 {
+        self.last_scrape_unix_ms.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1421,6 +1894,31 @@ impl AtomicTelemetry {
         self.host_cache_inbound_waiting
             .store(m.host_cache_inbound_waiting, Ordering::Release);
 
+        self.handoff_restore_fallback_total
+            .store(m.handoff_restore_fallback_total, Ordering::Release);
+        self.handoff_restore_strict_failed_total
+            .store(m.handoff_restore_strict_failed_total, Ordering::Release);
+        self.handoff_restore_hit_total
+            .store(m.handoff_restore_hit_total, Ordering::Release);
+        self.handoff_restore_gpu_resident_total
+            .store(m.handoff_restore_gpu_resident_total, Ordering::Release);
+        self.handoff_fallback_rpc_failed_total
+            .store(m.handoff_fallback_rpc_failed_total, Ordering::Release);
+        self.handoff_fallback_claim_failed_total
+            .store(m.handoff_fallback_claim_failed_total, Ordering::Release);
+        self.handoff_fallback_scope_mismatch_total
+            .store(m.handoff_fallback_scope_mismatch_total, Ordering::Release);
+        self.handoff_fallback_unsupported_media_total.store(
+            m.handoff_fallback_unsupported_media_total,
+            Ordering::Release,
+        );
+        self.handoff_rpc_seconds_sum_bits.store(
+            clean_f64(m.handoff_rpc_seconds_sum).to_bits(),
+            Ordering::Release,
+        );
+        self.handoff_rpc_seconds_count
+            .store(m.handoff_rpc_seconds_count, Ordering::Release);
+
         self.active_requests
             .store(m.active_requests, Ordering::Release);
         self.pending_requests
@@ -1469,6 +1967,14 @@ impl AtomicTelemetry {
                 .store(clean_f64(upd.prefill_tps).to_bits(), Ordering::Release);
             self.reused_tok_per_sec_bits
                 .store(clean_f64(upd.reused_tps).to_bits(), Ordering::Release);
+            self.handoff_rpc_avg_ms_bits.store(
+                clean_f64(upd.handoff_rpc_avg_ms).to_bits(),
+                Ordering::Release,
+            );
+            self.recent_handoff_fallbacks
+                .store(upd.recent_handoff_fallbacks, Ordering::Release);
+            self.recent_handoff_strict_failures
+                .store(upd.recent_handoff_strict_failures, Ordering::Release);
             match upd.recent_cache_hit_ratio {
                 Some(r) => {
                     self.recent_cache_hit_ratio_bits
@@ -1484,7 +1990,17 @@ impl AtomicTelemetry {
         }
         if upd.restarted {
             self.restarts_total.fetch_add(1, Ordering::Relaxed);
+            self.recent_handoff_fallbacks.store(0, Ordering::Release);
+            self.recent_handoff_strict_failures
+                .store(0, Ordering::Release);
         }
+        let is_disagg = m.handoff_restore_hit_total > 0
+            || m.handoff_restore_gpu_resident_total > 0
+            || m.handoff_rpc_seconds_count > 0
+            || m.handoff_restore_strict_failed_total > 0
+            || m.handoff_restore_fallback_total > 0;
+        self.disaggregated_decode
+            .store(is_disagg, Ordering::Release);
         let restarted = upd.restarted;
 
         self.cache_hits_total
@@ -1526,6 +2042,9 @@ impl AtomicTelemetry {
     /// Mark a generic OpenAI backend (without `/metrics`) healthy after a successful probe.
     pub fn mark_generic_healthy(&self) -> bool {
         self.clear_token_rates();
+        self.disaggregated_decode.store(false, Ordering::Release);
+        self.update_selene_scope(None);
+        self.update_adapters(AdaptersCache::default());
         self.scraped.store(false, Ordering::Release);
         self.sleeping.store(false, Ordering::Release);
         self.last_scrape_unix_ms
@@ -1568,6 +2087,11 @@ impl AtomicTelemetry {
             .store(0.0f64.to_bits(), Ordering::Release);
         self.reused_tok_per_sec_bits
             .store(0.0f64.to_bits(), Ordering::Release);
+        self.handoff_rpc_avg_ms_bits
+            .store(0.0f64.to_bits(), Ordering::Release);
+        self.recent_handoff_fallbacks.store(0, Ordering::Release);
+        self.recent_handoff_strict_failures
+            .store(0, Ordering::Release);
         self.has_recent_cache_hit.store(false, Ordering::Release);
         self.kv_eviction_pressure.store(false, Ordering::Release);
     }
@@ -1608,6 +2132,26 @@ impl AtomicTelemetry {
         self.models.read().map(|g| g.clone()).unwrap_or_default()
     }
 
+    pub fn update_selene_scope(&self, info: Option<SeleneScopeInfo>) {
+        if let Ok(mut guard) = self.selene_scope.write() {
+            *guard = info;
+        }
+    }
+
+    pub fn selene_scope(&self) -> Option<SeleneScopeInfo> {
+        self.selene_scope.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn update_adapters(&self, cache: AdaptersCache) {
+        if let Ok(mut guard) = self.adapters.write() {
+            *guard = cache;
+        }
+    }
+
+    pub fn adapters_cache(&self) -> AdaptersCache {
+        self.adapters.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
     pub fn update_raw_prometheus(&self, text: String) {
         if let Ok(mut guard) = self.raw_prometheus.write() {
             *guard = Some(text);
@@ -1639,6 +2183,14 @@ impl AtomicTelemetry {
             max_concurrency: self.max_concurrency.load(Ordering::Acquire),
             recent_preemptions: self.recent_preemptions.load(Ordering::Acquire),
             recent_host_cache_refusals: self.recent_host_cache_refusals.load(Ordering::Acquire),
+            recent_handoff_fallbacks: self.recent_handoff_fallbacks.load(Ordering::Acquire),
+            recent_handoff_strict_failures: self
+                .recent_handoff_strict_failures
+                .load(Ordering::Acquire),
+            handoff_rpc_avg_ms: f64::from_bits(
+                self.handoff_rpc_avg_ms_bits.load(Ordering::Acquire),
+            ),
+            disaggregated_decode: self.disaggregated_decode.load(Ordering::Acquire),
             completions_total,
             scrape_completions_baseline,
             external_active_requests: self.external_active_requests.load(Ordering::Acquire),
@@ -1697,6 +2249,32 @@ impl AtomicTelemetry {
                 host_cache_pool_refusal_drops_total: self
                     .host_cache_pool_refusal_drops_total
                     .load(Ordering::Acquire),
+                handoff_restore_hit_total: self.handoff_restore_hit_total.load(Ordering::Acquire),
+                handoff_restore_gpu_resident_total: self
+                    .handoff_restore_gpu_resident_total
+                    .load(Ordering::Acquire),
+                handoff_restore_fallback_total: self
+                    .handoff_restore_fallback_total
+                    .load(Ordering::Acquire),
+                handoff_restore_strict_failed_total: self
+                    .handoff_restore_strict_failed_total
+                    .load(Ordering::Acquire),
+                handoff_fallback_rpc_failed_total: self
+                    .handoff_fallback_rpc_failed_total
+                    .load(Ordering::Acquire),
+                handoff_fallback_claim_failed_total: self
+                    .handoff_fallback_claim_failed_total
+                    .load(Ordering::Acquire),
+                handoff_fallback_scope_mismatch_total: self
+                    .handoff_fallback_scope_mismatch_total
+                    .load(Ordering::Acquire),
+                handoff_fallback_unsupported_media_total: self
+                    .handoff_fallback_unsupported_media_total
+                    .load(Ordering::Acquire),
+                handoff_rpc_seconds_sum: f64::from_bits(
+                    self.handoff_rpc_seconds_sum_bits.load(Ordering::Acquire),
+                ),
+                handoff_rpc_seconds_count: self.handoff_rpc_seconds_count.load(Ordering::Acquire),
             },
         }
     }
@@ -1772,9 +2350,11 @@ pub async fn poll_backend_once_with_router(
         }
     }
 
-    // Fetch `/v1/models` on startup, health transitions, restarts, periodic refresh, or generic fallback.
+    // Fetch `/v1/models`, `/v1/model/info` (Selene scope_id), and `/v1/adapters` (diffusion
+    // adapter descriptors + active_cohort) on startup, health transitions, restarts, or refresh.
     if fetch_models || transitioned || restarted || !metrics_ok {
         let models_url = format!("{}/v1/models", backend.url);
+        let mut models_ok = false;
         if let Some((status, body)) =
             http_get_bytes(client, &models_url, "*/*", probe_timeout).await
             && status.is_success()
@@ -1785,19 +2365,65 @@ pub async fn poll_backend_once_with_router(
             if !metrics_ok {
                 backend.telemetry.mark_generic_healthy();
             }
+            models_ok = true;
+        }
+
+        if metrics_ok || models_ok {
+            let model_info_url = format!("{}/v1/model/info", backend.url);
+            if let Some((status, body)) =
+                http_get_bytes(client, &model_info_url, "application/json", probe_timeout).await
+            {
+                if status.is_success()
+                    && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body)
+                {
+                    backend
+                        .telemetry
+                        .update_selene_scope(parse_selene_scope_info(&json));
+                } else if status == http::StatusCode::NOT_FOUND {
+                    backend.telemetry.update_selene_scope(None);
+                }
+            }
+
+            let adapters_url = format!("{}/v1/adapters", backend.url);
+            let cohort_seq_before = backend.cohort_dispatch_seq();
+            if let Some((status, body)) =
+                http_get_bytes(client, &adapters_url, "application/json", probe_timeout).await
+            {
+                if status.is_success()
+                    && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body)
+                    && let Some(cache) = AdaptersCache::from_json(json)
+                {
+                    backend.telemetry.update_adapters(cache);
+                    backend.sync_scraped_cohort(cohort_seq_before);
+                } else if status == http::StatusCode::NOT_FOUND {
+                    backend.telemetry.update_adapters(AdaptersCache::default());
+                    backend.sync_scraped_cohort(cohort_seq_before);
+                }
+            }
             return;
         }
-        if !metrics_ok {
-            // Final lightweight probe on `/health` for generic servers without `/v1/models`.
-            let health_url = format!("{}/health", backend.url);
-            if let Some((status, _)) =
-                http_get_bytes(client, &health_url, "*/*", probe_timeout).await
-                && status.is_success()
-            {
-                backend.telemetry.mark_generic_healthy();
-                return;
-            }
-            backend.telemetry.record_poll_failure(unhealthy_threshold);
+
+        // Final lightweight probe on `/health` for generic servers without `/v1/models`.
+        let health_url = format!("{}/health", backend.url);
+        if let Some((status, _)) = http_get_bytes(client, &health_url, "*/*", probe_timeout).await
+            && status.is_success()
+        {
+            backend.telemetry.mark_generic_healthy();
+            return;
+        }
+        backend.telemetry.record_poll_failure(unhealthy_threshold);
+    } else if !backend.telemetry.adapters_cache().descriptors.is_empty() {
+        // Keep diffusion `active_cohort` fresh on every poll tick when adapters are attached.
+        let adapters_url = format!("{}/v1/adapters", backend.url);
+        let cohort_seq_before = backend.cohort_dispatch_seq();
+        if let Some((status, body)) =
+            http_get_bytes(client, &adapters_url, "application/json", probe_timeout).await
+            && status.is_success()
+            && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body)
+            && let Some(cache) = AdaptersCache::from_json(json)
+        {
+            backend.telemetry.update_adapters(cache);
+            backend.sync_scraped_cohort(cohort_seq_before);
         }
     }
 }

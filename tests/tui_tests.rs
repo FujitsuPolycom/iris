@@ -730,6 +730,7 @@ async fn interactive_backend_selection_and_live_drain_undrain_toggle() {
             once: false,
             no_color: true,
             theme: iris::tui::TopTheme::Slate,
+            activity_style: iris::tui::ActivityStyle::Bars,
             admin_token: Some("super-secret-value-xyz".to_owned()),
         }
     );
@@ -1204,4 +1205,170 @@ fn top_theme_prefs_path_roundtrip_atomic_overwrite_and_corrupt_fallback() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn activity_graphs_toggle_120s_window_prefs_and_braille_rendering() {
+    use iris::tui::{
+        ActivityStyle, GRAPH_WINDOW_SECS, TopPrefs, TopTheme, load_saved_activity_style_from_path,
+        load_saved_theme_from_path, save_prefs_to_path, save_theme_to_path,
+    };
+    use std::time::Instant;
+
+    assert_eq!(ActivityStyle::default(), ActivityStyle::Bars);
+    assert_eq!(ActivityStyle::Bars.toggle(), ActivityStyle::Graphs);
+    assert_eq!(ActivityStyle::Graphs.toggle(), ActivityStyle::Bars);
+    assert_eq!(
+        ActivityStyle::parse_name("FLARE").unwrap(),
+        ActivityStyle::Graphs
+    );
+    assert_eq!(
+        ActivityStyle::parse_name("sparklines").unwrap(),
+        ActivityStyle::Bars
+    );
+    assert!(ActivityStyle::parse_name("pie").is_err());
+
+    // Prefs persistence: `save_prefs_to_path` persists both theme and activity_style, and
+    // `save_theme_to_path` preserves any existing valid `activity_style`.
+    let dir = std::env::temp_dir().join(format!("iris-activity-prefs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prefs_file = dir.join("top.json");
+    assert_eq!(load_saved_activity_style_from_path(&prefs_file), None);
+
+    save_prefs_to_path(
+        &prefs_file,
+        &TopPrefs {
+            theme: Some("nord".to_owned()),
+            activity_style: Some("graphs".to_owned()),
+        },
+    )
+    .expect("save_prefs_to_path should succeed");
+    assert_eq!(
+        load_saved_theme_from_path(&prefs_file),
+        Some(TopTheme::Nord)
+    );
+    assert_eq!(
+        load_saved_activity_style_from_path(&prefs_file),
+        Some(ActivityStyle::Graphs)
+    );
+
+    save_theme_to_path(&prefs_file, TopTheme::Amber).expect("save_theme_to_path should succeed");
+    assert_eq!(
+        load_saved_theme_from_path(&prefs_file),
+        Some(TopTheme::Amber)
+    );
+    assert_eq!(
+        load_saved_activity_style_from_path(&prefs_file),
+        Some(ActivityStyle::Graphs)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 120s rolling window pruning, monotonic time clamping, and `[g]` hotkey toggling.
+    let mut app = TopApp::new("http://192.0.2.10:8055".to_owned(), 250, true);
+    let t0 = Instant::now();
+    let mut snap = sample_idle_4_backend_snapshot();
+    for step in 0..=15 {
+        snap.total_decode_tok_per_sec = Some(50.0 + (step as f64) * 15.0);
+        snap.total_prefill_tok_per_sec = Some(400.0 + (step as f64) * 100.0);
+        snap.total_inflight_prefill_tokens = step * 512;
+        app.apply_snapshot_at(t0 + Duration::from_secs(step * 10), snap.clone());
+    }
+    // 150s span prunes points older than 120s while retaining the rolling window.
+    assert!(
+        app.history.graph_points.len() <= 13,
+        "expected <= 13 points in 120s window at 10s cadence, got {}",
+        app.history.graph_points.len()
+    );
+    let first_t = app.history.graph_points.front().unwrap().0;
+    let last_t = app.history.graph_points.back().unwrap().0;
+    assert!(last_t - first_t <= GRAPH_WINDOW_SECS + 1e-6);
+
+    // Default `Bars` mode renders `[g] graphs` hint in Live Activity title.
+    let bars_frame = render_once_frame(&app, 140, 38);
+    assert!(bars_frame.contains("[g] graphs"));
+
+    // Ctrl+G and Alt+G must NOT toggle activity style.
+    for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+        let ev = KeyEvent::new_with_kind(KeyCode::Char('g'), mods, KeyEventKind::Press);
+        assert!(!app.handle_key(ev));
+        assert_eq!(app.activity_style, ActivityStyle::Bars);
+    }
+
+    // Pressing `g` switches to HyperFlare-style Braille `Graphs`.
+    assert!(!app.handle_key(key_press(KeyCode::Char('g'))));
+    assert_eq!(app.activity_style, ActivityStyle::Graphs);
+
+    // Full 2x2 grid at 140x38 and 120x35 renders all 4 charts with Braille glyphs & axes.
+    for (w, h) in [(140u16, 38u16), (120u16, 35u16)] {
+        let frame = render_once_frame(&app, w, h);
+        assert!(!frame.contains('\x1b'));
+        assert!(frame.contains("Live Activity (120s) · [g] bars"));
+        assert!(frame.contains("PREFILL"));
+        assert!(frame.contains("GENERATION") || frame.contains("GEN "));
+        assert!(frame.contains("ACTIVE"));
+        assert!(frame.contains("PREFILL Q") || frame.contains("PF Q"));
+        assert!(frame.contains("-120s"));
+        assert!(frame.contains("now"));
+        assert!(frame.contains("max"));
+        assert!(
+            frame
+                .chars()
+                .any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)),
+            "expected Braille plot glyphs at {w}x{h}"
+        );
+    }
+
+    // Wide-but-short 120x24 renders 1x2 side-by-side PREFILL + GENERATION charts + footer.
+    let wide_short = render_once_frame(&app, 120, 24);
+    assert!(wide_short.contains("PREFILL"));
+    assert!(wide_short.contains("GENERATION") || wide_short.contains("GEN "));
+    assert!(
+        wide_short
+            .chars()
+            .any(|c| ('\u{2800}'..='\u{28FF}').contains(&c))
+    );
+
+    // Compact 80x24 renders hero GEN Braille chart without clipping `[g]grph` or `[t]slate`.
+    app.compact_mode = true;
+    app.sort_mode = SortMode::Weight;
+    let narrow = render_once_frame(&app, 80, 24);
+    assert!(narrow.contains("[g]grph"));
+    assert!(narrow.contains("[t]slate"));
+    assert!(narrow.contains("GENERATION ") || narrow.contains("GEN "));
+    assert!(
+        narrow
+            .chars()
+            .any(|c| ('\u{2800}'..='\u{28FF}').contains(&c))
+    );
+
+    // Single-sample (`--once`) and all 5 themes render cleanly in Graphs mode.
+    let mut single = TopApp::new("http://192.0.2.10:8055".to_owned(), 250, false);
+    single.activity_style = ActivityStyle::Graphs;
+    single.once_mode = true;
+    single.apply_snapshot(snap);
+    for theme in [
+        TopTheme::Slate,
+        TopTheme::Nord,
+        TopTheme::Amber,
+        TopTheme::Mono,
+        TopTheme::Prism,
+    ] {
+        single.theme = theme;
+        let colored = render_once_frame(&single, 130, 36);
+        assert!(colored.contains("-120s"));
+        assert!(
+            colored
+                .chars()
+                .any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)),
+            "single sample should render Braille scatter dot for {theme:?}"
+        );
+    }
+
+    // Shift+G toggles back to Bars cleanly, and `r` resets `graph_points`.
+    let shift_g =
+        KeyEvent::new_with_kind(KeyCode::Char('G'), KeyModifiers::SHIFT, KeyEventKind::Press);
+    assert!(!app.handle_key(shift_g));
+    assert_eq!(app.activity_style, ActivityStyle::Bars);
+    assert!(!app.handle_key(key_press(KeyCode::Char('r'))));
+    assert_eq!(app.history.graph_points.len(), 1);
 }

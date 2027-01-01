@@ -128,6 +128,11 @@ struct TopArgs {
     #[arg(long, value_enum, ignore_case = true)]
     theme: Option<iris::tui::TopTheme>,
 
+    /// Live Activity visualization (`bars` compact sparklines or `graphs` HyperFlare-style Braille charts; toggle & save with `g`).
+    /// Precedence: `--activity-style` > `IRIS_ACTIVITY_STYLE` > saved `top.json` > `bars`.
+    #[arg(long, value_enum, ignore_case = true)]
+    activity_style: Option<iris::tui::ActivityStyle>,
+
     /// Disable ANSI colors (also respects NO_COLOR environment variable).
     #[arg(long, default_value_t = false)]
     no_color: bool,
@@ -171,6 +176,46 @@ fn resolve_top_theme_with_sources(
         }
     }
     Ok(saved_theme.unwrap_or_default())
+}
+
+#[cfg(feature = "tui")]
+fn resolve_top_activity_style(
+    cli_style: Option<iris::tui::ActivityStyle>,
+) -> Result<iris::tui::ActivityStyle, String> {
+    let env_style = std::env::var("IRIS_ACTIVITY_STYLE");
+    let saved_style = if cli_style.is_none()
+        && (matches!(env_style.as_deref(), Err(std::env::VarError::NotPresent))
+            || matches!(env_style.as_deref(), Ok(s) if s.trim().is_empty()))
+    {
+        iris::tui::load_saved_activity_style()
+    } else {
+        None
+    };
+    resolve_top_activity_style_with_sources(cli_style, env_style, saved_style)
+}
+
+#[cfg(feature = "tui")]
+fn resolve_top_activity_style_with_sources(
+    cli_style: Option<iris::tui::ActivityStyle>,
+    env_style: Result<String, std::env::VarError>,
+    saved_style: Option<iris::tui::ActivityStyle>,
+) -> Result<iris::tui::ActivityStyle, String> {
+    if let Some(s) = cli_style {
+        return Ok(s);
+    }
+    match env_style {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return iris::tui::ActivityStyle::parse_name(trimmed);
+            }
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("IRIS_ACTIVITY_STYLE environment variable is not valid UTF-8".to_owned());
+        }
+    }
+    Ok(saved_style.unwrap_or_default())
 }
 
 fn resolve_admin_token(
@@ -229,6 +274,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "tui")]
     if let Some(Command::Top(top)) = cli.command {
         let theme = resolve_top_theme(top.theme)?;
+        let activity_style = resolve_top_activity_style(top.activity_style)?;
         let admin_token = if top.once && top.admin_token_file.is_none() {
             None
         } else {
@@ -240,6 +286,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             once: top.once,
             no_color: top.no_color,
             theme,
+            activity_style,
             admin_token,
         };
         return iris::tui::run_top(cfg).await;
@@ -716,6 +763,53 @@ mod tests {
                     "bad"
                 ))),
                 Some(iris::tui::TopTheme::Nord),
+            )
+            .unwrap_err()
+            .contains("not valid UTF-8")
+        );
+
+        // Activity style precedence: CLI > IRIS_ACTIVITY_STYLE > saved top.json > Bars.
+        assert_eq!(
+            resolve_top_activity_style_with_sources(
+                Some(iris::tui::ActivityStyle::Graphs),
+                Ok("bars".to_owned()),
+                Some(iris::tui::ActivityStyle::Bars),
+            )
+            .unwrap(),
+            iris::tui::ActivityStyle::Graphs
+        );
+        assert_eq!(
+            resolve_top_activity_style_with_sources(
+                None,
+                Ok(" flare ".to_owned()),
+                Some(iris::tui::ActivityStyle::Bars),
+            )
+            .unwrap(),
+            iris::tui::ActivityStyle::Graphs
+        );
+        assert_eq!(
+            resolve_top_activity_style_with_sources(
+                None,
+                Err(std::env::VarError::NotPresent),
+                Some(iris::tui::ActivityStyle::Graphs),
+            )
+            .unwrap(),
+            iris::tui::ActivityStyle::Graphs
+        );
+        assert_eq!(
+            resolve_top_activity_style_with_sources(None, Ok("   ".to_owned()), None).unwrap(),
+            iris::tui::ActivityStyle::Bars
+        );
+        assert!(
+            resolve_top_activity_style_with_sources(None, Ok("radar".to_owned()), None).is_err()
+        );
+        assert!(
+            resolve_top_activity_style_with_sources(
+                None,
+                Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                    "bad"
+                ))),
+                Some(iris::tui::ActivityStyle::Graphs),
             )
             .unwrap_err()
             .contains("not valid UTF-8")

@@ -5,14 +5,17 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{
+    Axis, Block, BorderType, Borders, Cell, Chart, Dataset, GraphType, Paragraph, Row, Table, Wrap,
+};
 
 use crate::metrics::HealthState;
 use crate::tui::model::{
-    BackendStatus, HISTORY_LEN, NoticeKind, StatusSnapshot, TopApp, TopTheme, format_latency_ms,
-    format_tok_rate, format_tokens, format_uptime, format_weight, ordered_backends,
-    render_sparkline,
+    ActivityStyle, BackendStatus, GRAPH_WINDOW_SECS, HISTORY_LEN, NoticeKind, StatusSnapshot,
+    TopApp, TopTheme, format_latency_ms, format_tok_rate, format_tokens, format_uptime,
+    format_weight, ordered_backends, render_sparkline,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -495,10 +498,11 @@ fn render_header(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: 
         (rows[1], rows[2])
     };
 
-    // Compact hotkey legend + view/sort/theme pills (tightened on narrow terminals to avoid clipping).
+    // Compact hotkey legend + view/sort/activity/theme pills (tightened on narrow terminals to avoid clipping).
     let view_label = if app.compact_mode { "compact" } else { "wide" };
     let theme_label = app.theme.label();
-    let narrow_keys = (multi && area.width < 100) || (!multi && area.width < 84);
+    let activity_label = app.activity_style.label();
+    let narrow_keys = (multi && area.width < 110) || (!multi && area.width < 94);
     let mut keys_spans = if narrow_keys {
         let mut spans = vec![
             Span::styled(" [q]", pal.bold(pal.key_color(pal.cyan))),
@@ -513,9 +517,17 @@ fn render_header(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: 
             Span::styled(format!("{view_label} "), pal.dim_style()),
             Span::styled("[s]", pal.bold(pal.key_color(pal.blue))),
             Span::styled(format!("{} ", app.sort_mode.label()), pal.dim_style()),
-            Span::styled("[t]", pal.bold(pal.key_color(pal.cyan))),
-            Span::styled(theme_label.to_owned(), pal.dim_style()),
         ];
+        if !multi {
+            let short_act = match app.activity_style {
+                ActivityStyle::Bars => "bars",
+                ActivityStyle::Graphs => "grph",
+            };
+            spans.push(Span::styled("[g]", pal.bold(pal.key_color(pal.magenta))));
+            spans.push(Span::styled(format!("{short_act} "), pal.dim_style()));
+        }
+        spans.push(Span::styled("[t]", pal.bold(pal.key_color(pal.cyan))));
+        spans.push(Span::styled(theme_label.to_owned(), pal.dim_style()));
         if multi {
             spans.push(Span::styled(
                 " [Tab/1-9]",
@@ -538,6 +550,8 @@ fn render_header(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, pal: 
             Span::styled(format!(" {view_label} "), pal.dim_style()),
             Span::styled("[s]", pal.bold(pal.key_color(pal.blue))),
             Span::styled(format!(" sort:{} ", app.sort_mode.label()), pal.dim_style()),
+            Span::styled("[g]", pal.bold(pal.key_color(pal.magenta))),
+            Span::styled(format!(" {activity_label} "), pal.dim_style()),
             Span::styled("[t]", pal.bold(pal.key_color(pal.cyan))),
             Span::styled(format!(" {theme_label}"), pal.dim_style()),
         ];
@@ -1271,6 +1285,20 @@ fn render_backends_table(
 fn format_alarm_cell(b: &BackendStatus, wide: bool, pal: &Palette) -> Cell<'static> {
     let is_down = b.health == HealthState::Unhealthy;
     if !is_down && !b.draining && !b.has_alarm() && b.restarts_total == 0 {
+        if wide && b.disaggregated_decode {
+            let label = if b.handoff_rpc_avg_ms.is_finite() && b.handoff_rpc_avg_ms > 0.0 {
+                format!("✓ PD {}", format_latency_ms(b.handoff_rpc_avg_ms))
+            } else {
+                "✓ PD".to_owned()
+            };
+            return Cell::from(Span::styled(label, pal.fg(pal.cyan)));
+        }
+        if wide && b.active_adapters_count > 0 {
+            return Cell::from(Span::styled(
+                format!("✓ A:{}", b.active_adapters_count),
+                pal.fg(pal.violet),
+            ));
+        }
         return Cell::from(Span::styled(
             if wide { "✓ ok" } else { "✓" },
             pal.dim_style(),
@@ -1299,6 +1327,25 @@ fn format_alarm_cell(b: &BackendStatus, wide: bool, pal: &Palette) -> Cell<'stat
                 "DRAIN".to_owned()
             } else {
                 "DRN".to_owned()
+            },
+            pal.amber,
+        );
+    }
+    if b.recent_handoff_strict_failures > 0 {
+        push_part(
+            if wide {
+                "pd:err".to_owned()
+            } else {
+                "pd!".to_owned()
+            },
+            pal.rose,
+        );
+    } else if b.recent_handoff_fallbacks > 0 {
+        push_part(
+            if wide {
+                "pd:fb".to_owned()
+            } else {
+                "pfb".to_owned()
             },
             pal.amber,
         );
@@ -1365,11 +1412,30 @@ fn render_sparklines_panel(
     app: &TopApp,
     pal: &Palette,
 ) {
-    let title = format!(
-        " Live Activity ({}/{} samples) ",
-        app.history.len(),
-        HISTORY_LEN
-    );
+    let title = match app.activity_style {
+        ActivityStyle::Bars => {
+            if area.width >= 48 {
+                format!(
+                    " Live Activity ({}/{} samples) · [g] graphs ",
+                    app.history.len(),
+                    HISTORY_LEN
+                )
+            } else {
+                format!(
+                    " Live Activity ({}/{}) [g] ",
+                    app.history.len(),
+                    HISTORY_LEN
+                )
+            }
+        }
+        ActivityStyle::Graphs => {
+            if area.width >= 40 {
+                " Live Activity (120s) · [g] bars ".to_owned()
+            } else {
+                " Live Activity · [g] bars ".to_owned()
+            }
+        }
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1379,6 +1445,11 @@ fn render_sparklines_panel(
     frame.render_widget(block, area);
 
     if inner.width < 12 || inner.height < 3 {
+        return;
+    }
+
+    if app.activity_style == ActivityStyle::Graphs && inner.width >= 22 && inner.height >= 6 {
+        render_activity_graphs(frame, inner, snap, app, pal);
         return;
     }
 
@@ -1438,6 +1509,271 @@ fn render_sparklines_panel(
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn format_count_peak(value: f64) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        "0".to_owned()
+    } else {
+        format_tokens(value.round() as u64)
+    }
+}
+
+fn render_activity_graphs(
+    frame: &mut ratatui::Frame<'_>,
+    inner: Rect,
+    snap: &StatusSnapshot,
+    app: &TopApp,
+    pal: &Palette,
+) {
+    let now_t = app
+        .history
+        .graph_points
+        .back()
+        .map_or(0.0, |(time, _)| *time);
+    let mut prefill_pts = Vec::with_capacity(app.history.graph_points.len());
+    let mut decode_pts = Vec::with_capacity(app.history.graph_points.len());
+    let mut active_pts = Vec::with_capacity(app.history.graph_points.len());
+    let mut pf_q_pts = Vec::with_capacity(app.history.graph_points.len());
+    for &(t, pt) in &app.history.graph_points {
+        let x = (t - now_t).clamp(-GRAPH_WINDOW_SECS, 0.0);
+        prefill_pts.push((x, pt.prefill_tok_s));
+        decode_pts.push((x, pt.decode_tok_s));
+        active_pts.push((x, pt.active_reqs));
+        pf_q_pts.push((x, pt.inflight_prefill));
+    }
+
+    let tok_now = snap.total_tok_per_sec();
+    let pf_tok_s = snap.total_prefill_tok_per_sec();
+    let act_now = snap.total_effective_active();
+    let pf_now = snap.total_inflight_prefill_tokens;
+
+    if inner.width >= 44 && inner.height >= 12 {
+        // Full 2x2 HyperFlare-style Braille chart grid.
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(inner);
+        let top = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(rows[0]);
+        let bottom = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(rows[1]);
+
+        let pf_title = if top[0].width >= 28 {
+            format!(" PREFILL {} tok/s ", format_tok_rate(pf_tok_s))
+        } else {
+            format!(" PREFILL {} ", format_tok_rate(pf_tok_s))
+        };
+        let gen_title = if top[1].width >= 30 {
+            format!(" GENERATION {} tok/s ", format_tok_rate(tok_now))
+        } else {
+            format!(" GEN {} tok/s ", format_tok_rate(tok_now))
+        };
+        let act_title = if bottom[0].width >= 24 {
+            format!(" ACTIVE {} reqs ", act_now)
+        } else {
+            format!(" ACTIVE {} ", act_now)
+        };
+        let pfq_title = if bottom[1].width >= 28 {
+            format!(" PREFILL Q {} tok ", format_tokens(pf_now))
+        } else {
+            format!(" PF Q {} ", format_tokens(pf_now))
+        };
+
+        draw_braille_chart(
+            frame,
+            top[0],
+            pf_title,
+            &prefill_pts,
+            pal.blue,
+            format_tok_rate,
+            pal,
+        );
+        draw_braille_chart(
+            frame,
+            top[1],
+            gen_title,
+            &decode_pts,
+            pal.emerald,
+            format_tok_rate,
+            pal,
+        );
+        draw_braille_chart(
+            frame,
+            bottom[0],
+            act_title,
+            &active_pts,
+            pal.magenta,
+            format_count_peak,
+            pal,
+        );
+        draw_braille_chart(
+            frame,
+            bottom[1],
+            pfq_title,
+            &pf_q_pts,
+            pal.amber,
+            format_count_peak,
+            pal,
+        );
+    } else if inner.width >= 44 {
+        // Wide but short pane: 1x2 PREFILL + GENERATION charts plus compact footer line.
+        let (chart_area, footer_area) = if inner.height >= 7 {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(6), Constraint::Length(1)])
+                .split(inner);
+            (split[0], Some(split[1]))
+        } else {
+            (inner, None)
+        };
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(chart_area);
+        let pf_title = if cols[0].width >= 28 {
+            format!(" PREFILL {} tok/s ", format_tok_rate(pf_tok_s))
+        } else {
+            format!(" PREFILL {} ", format_tok_rate(pf_tok_s))
+        };
+        let gen_title = if cols[1].width >= 30 {
+            format!(" GENERATION {} tok/s ", format_tok_rate(tok_now))
+        } else {
+            format!(" GEN {} tok/s ", format_tok_rate(tok_now))
+        };
+        draw_braille_chart(
+            frame,
+            cols[0],
+            pf_title,
+            &prefill_pts,
+            pal.blue,
+            format_tok_rate,
+            pal,
+        );
+        draw_braille_chart(
+            frame,
+            cols[1],
+            gen_title,
+            &decode_pts,
+            pal.emerald,
+            format_tok_rate,
+            pal,
+        );
+        if let Some(footer) = footer_area {
+            let line = Line::from(vec![
+                Span::styled(" active ", pal.dim_style()),
+                Span::styled(act_now.to_string(), pal.bold(pal.magenta)),
+                Span::styled(" · prefill Q ", pal.dim_style()),
+                Span::styled(
+                    format!("{} tok", format_tokens(pf_now)),
+                    pal.bold(pal.amber),
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(line), footer);
+        }
+    } else {
+        // Compact 80x24 pane: hero GENERATION Braille chart plus 1-line summary.
+        let (chart_area, footer_area) = if inner.height >= 7 {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(6), Constraint::Length(1)])
+                .split(inner);
+            (split[0], Some(split[1]))
+        } else {
+            (inner, None)
+        };
+        let gen_title = if chart_area.width >= 30 {
+            format!(" GENERATION {} tok/s ", format_tok_rate(tok_now))
+        } else {
+            format!(" GEN {} tok/s ", format_tok_rate(tok_now))
+        };
+        draw_braille_chart(
+            frame,
+            chart_area,
+            gen_title,
+            &decode_pts,
+            pal.emerald,
+            format_tok_rate,
+            pal,
+        );
+        if let Some(footer) = footer_area {
+            let line = Line::from(vec![
+                Span::styled(" pf ", pal.dim_style()),
+                Span::styled(
+                    format!("{}/s", format_tok_rate(pf_tok_s)),
+                    pal.bold(pal.blue),
+                ),
+                Span::styled(" · act ", pal.dim_style()),
+                Span::styled(act_now.to_string(), pal.bold(pal.magenta)),
+                Span::styled(" · q ", pal.dim_style()),
+                Span::styled(format_tokens(pf_now), pal.bold(pal.amber)),
+            ]);
+            frame.render_widget(Paragraph::new(line), footer);
+        }
+    }
+}
+
+fn draw_braille_chart(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    title: String,
+    points: &[(f64, f64)],
+    color: Color,
+    format_peak: fn(f64) -> String,
+    pal: &Palette,
+) {
+    if area.width < 12 || area.height < 5 {
+        return;
+    }
+    let peak = points
+        .iter()
+        .map(|&(_, y)| if y.is_finite() { y.max(0.0) } else { 0.0 })
+        .fold(0.0_f64, f64::max);
+    // Borders (2), x-axis line (1), and x-axis labels (1) occupy 4 rows outside the plot area.
+    let label_rows = area.height.saturating_sub(4).max(2) as usize;
+    let mut y_labels: Vec<Line<'static>> = vec![Line::default(); label_rows];
+    y_labels[label_rows - 1] = Line::from(format_peak(peak));
+    y_labels[label_rows - 2] = Line::from("max");
+
+    let graph_type = if points.len() == 1 {
+        GraphType::Scatter
+    } else {
+        GraphType::Line
+    };
+    let dataset = Dataset::default()
+        .marker(Marker::Braille)
+        .graph_type(graph_type)
+        .style(pal.fg(color))
+        .data(points);
+
+    let title_color = if pal.is_prism() { color } else { pal.text };
+    let border_color = if pal.is_prism() { color } else { pal.border };
+
+    let chart = Chart::new(vec![dataset])
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(pal.fg(border_color))
+                .title(Span::styled(title, pal.bold(title_color))),
+        )
+        .x_axis(
+            Axis::default()
+                .bounds([-GRAPH_WINDOW_SECS, 0.0])
+                .labels([Span::raw("-120s"), Span::raw("now")])
+                .style(pal.dim_style()),
+        )
+        .y_axis(
+            Axis::default()
+                .bounds([0.0, peak.max(1.0) * 1.15])
+                .labels(y_labels)
+                .style(pal.dim_style()),
+        );
+    frame.render_widget(chart, area);
 }
 
 fn render_traffic_and_aliases_panel(

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -8,6 +8,10 @@ use bytes::Bytes;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+use crate::adapters::{
+    AdapterRequestInfo, CanonicalCohort, extract_adapter_request_info_from_value,
+    extract_adapter_request_info_json,
+};
 use crate::metrics::{AtomicTelemetry, HealthState, TelemetrySnapshot};
 use crate::prefix::{
     DEFAULT_CONTINUATION_PIN_LRU_ENTRIES, DEFAULT_RESPONSE_PIN_LRU_ENTRIES, MAX_BACKENDS,
@@ -44,6 +48,7 @@ pub enum RouteReason {
     PrefixHit,
     ResponsePin,
     ContinuationPin,
+    AdapterCohort,
     SoftPd,
     LeastLoaded,
     Fallback,
@@ -55,6 +60,7 @@ impl RouteReason {
             Self::PrefixHit => "prefix-hit",
             Self::ResponsePin => "response-pin",
             Self::ContinuationPin => "continuation-pin",
+            Self::AdapterCohort => "adapter-cohort",
             Self::SoftPd => "soft-pd",
             Self::LeastLoaded => "least-loaded",
             Self::Fallback => "fallback",
@@ -504,6 +510,67 @@ pub(crate) fn prepare_proxy_request<'a>(
     }
 }
 
+/// Single-pass JSON preparation for diffusion adapter endpoints (`/v1/images/generations`,
+/// `/v1/images/edits`, `/v1/videos`), avoiding double JSON parsing of large base64 payloads.
+pub(crate) fn prepare_adapter_json_request<'a>(
+    body: &[u8],
+    aliases: &'a [ModelAlias],
+) -> (ProxyBodyPrep<'a>, Option<AdapterRequestInfo>) {
+    if body.is_empty() {
+        return (ProxyBodyPrep::Passthrough { analysis: None }, None);
+    }
+    if aliases.is_empty() {
+        let info = extract_adapter_request_info_json(body);
+        return (ProxyBodyPrep::Passthrough { analysis: None }, info);
+    }
+
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return (ProxyBodyPrep::Passthrough { analysis: None }, None);
+    };
+    if !val.is_object() {
+        return (ProxyBodyPrep::Passthrough { analysis: None }, None);
+    }
+    let mut info = extract_adapter_request_info_from_value(&val);
+    let Some(obj) = val.as_object_mut() else {
+        return (ProxyBodyPrep::Passthrough { analysis: None }, None);
+    };
+    let matched_alias = obj
+        .get("model")
+        .and_then(|v| v.as_str())
+        .and_then(|req_model| aliases.iter().find(|a| a.alias == req_model));
+
+    let Some(alias) = matched_alias else {
+        return (ProxyBodyPrep::Passthrough { analysis: None }, Some(info));
+    };
+
+    merge_alias_core_parameters(obj, &alias.core_parameters);
+    if alias.is_multi_target() {
+        info.model = Some(alias.alias.clone());
+        (
+            ProxyBodyPrep::MultiTarget {
+                alias,
+                deferred_json: val,
+                analysis: None,
+            },
+            Some(info),
+        )
+    } else {
+        obj.insert(
+            "model".to_owned(),
+            serde_json::Value::String(alias.target_model.clone()),
+        );
+        info.model = Some(alias.target_model.clone());
+        let prep = match serde_json::to_vec(&val) {
+            Ok(serialized) => ProxyBodyPrep::SingleTarget {
+                body: Bytes::from(serialized),
+                analysis: None,
+            },
+            Err(_) => ProxyBodyPrep::Passthrough { analysis: None },
+        };
+        (prep, Some(info))
+    }
+}
+
 /// Inspect a JSON inference request body against configured [`ModelAlias`] entries.
 ///
 /// Merges default `core_parameters` (caller values always win). Single-target non-wildcard
@@ -647,6 +714,7 @@ pub struct BackendNode {
     pub routed_prefix_hit: AtomicU64,
     pub routed_response_pin: AtomicU64,
     pub routed_continuation_pin: AtomicU64,
+    pub routed_adapter_cohort: AtomicU64,
     pub routed_soft_pd: AtomicU64,
     pub routed_least_loaded: AtomicU64,
     pub routed_fallback: AtomicU64,
@@ -654,6 +722,9 @@ pub struct BackendNode {
     pub aborts_total: AtomicU64,
     pub errors_total: AtomicU64,
     pub prefix_clears_total: AtomicU64,
+    /// `(dispatch_seq, optimistic_cohort)` unified under a single lock to eliminate TOCTOU
+    /// between scrape sync and concurrent dispatches/rollbacks.
+    optimistic_cohort: RwLock<(u64, Option<CanonicalCohort>)>,
 }
 
 impl BackendNode {
@@ -671,6 +742,7 @@ impl BackendNode {
             routed_prefix_hit: AtomicU64::new(0),
             routed_response_pin: AtomicU64::new(0),
             routed_continuation_pin: AtomicU64::new(0),
+            routed_adapter_cohort: AtomicU64::new(0),
             routed_soft_pd: AtomicU64::new(0),
             routed_least_loaded: AtomicU64::new(0),
             routed_fallback: AtomicU64::new(0),
@@ -678,7 +750,75 @@ impl BackendNode {
             aborts_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
             prefix_clears_total: AtomicU64::new(0),
+            optimistic_cohort: RwLock::new((0, None)),
         }
+    }
+
+    #[inline]
+    pub fn cohort_dispatch_seq(&self) -> u64 {
+        self.optimistic_cohort
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+    }
+
+    /// Record the cohort most recently dispatched to this backend so back-to-back requests
+    /// stick before the next `GET /v1/adapters` scrape completes. Returns `(seq, previous)`
+    /// for conditional rollback if the upstream connection or request fails.
+    pub fn set_optimistic_cohort(&self, cohort: CanonicalCohort) -> (u64, Option<CanonicalCohort>) {
+        let mut guard = self
+            .optimistic_cohort
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        let prev = guard.1.replace(cohort);
+        (guard.0, prev)
+    }
+
+    /// Revert an optimistic cohort update if no newer dispatch or clear superseded `dispatch_seq`.
+    pub fn rollback_optimistic_cohort(&self, dispatch_seq: u64, previous: Option<CanonicalCohort>) {
+        let mut guard = self
+            .optimistic_cohort
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.0 == dispatch_seq {
+            guard.1 = previous;
+        }
+    }
+
+    /// Clear optimistic cohort override when a fresh `GET /v1/adapters` scrape finishes
+    /// without any intervening adapter dispatch (prevents stale-scrape regression).
+    pub fn sync_scraped_cohort(&self, seq_before_scrape: u64) {
+        let mut guard = self
+            .optimistic_cohort
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.0 == seq_before_scrape {
+            guard.1 = None;
+        }
+    }
+
+    /// Clear optimistic cohort unconditionally (e.g. on backend restart).
+    pub fn clear_optimistic_cohort(&self) {
+        let mut guard = self
+            .optimistic_cohort
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = None;
+    }
+
+    /// Effective active adapter cohort (optimistic recent dispatch, falling back to scraped truth).
+    pub fn effective_active_cohort(&self) -> CanonicalCohort {
+        if let Some(ref c) = self
+            .optimistic_cohort
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+        {
+            return c.clone();
+        }
+        self.telemetry.adapters_cache().active_cohort
     }
 
     #[inline]
@@ -740,6 +880,9 @@ impl BackendNode {
             RouteReason::ResponsePin => self.routed_response_pin.fetch_add(1, Ordering::Relaxed),
             RouteReason::ContinuationPin => {
                 self.routed_continuation_pin.fetch_add(1, Ordering::Relaxed)
+            }
+            RouteReason::AdapterCohort => {
+                self.routed_adapter_cohort.fetch_add(1, Ordering::Relaxed)
             }
             RouteReason::SoftPd => self.routed_soft_pd.fetch_add(1, Ordering::Relaxed),
             RouteReason::LeastLoaded => self.routed_least_loaded.fetch_add(1, Ordering::Relaxed),
@@ -1082,6 +1225,8 @@ impl Router {
             self.prefix_index.clear_backend(backend_idx);
             self.response_pins.clear_backend(backend_idx);
             self.continuation_pins.clear_backend(backend_idx);
+            backend.clear_optimistic_cohort();
+            backend.telemetry.update_selene_scope(None);
             backend.prefix_clears_total.fetch_add(1, Ordering::Relaxed);
             eprintln!(
                 "iris detected restart on backend '{}'; cleared stale warm-prefix, response-pin, and continuation-pin entries",
@@ -1285,6 +1430,258 @@ impl Router {
             completed: AtomicBool::new(false),
             dispatched_at: Instant::now(),
             prefix_analysis: None,
+            optimistic_cohort_rollback: None,
+        })
+    }
+
+    /// Select a diffusion backend for an adapter-capable request (`/v1/images/generations`,
+    /// `/v1/images/edits`, `/v1/videos`), filtering to backends capable of resolving the
+    /// requested adapters and preferring replicas already patched to the exact canonical cohort
+    /// (avoiding full-drain VMM weight reloads).
+    pub fn acquire_for_adapters(
+        self: &Arc<Self>,
+        info: &AdapterRequestInfo,
+        exclude_mask: u64,
+    ) -> Option<RequestLease> {
+        let cfg = self.config();
+        let num = self.backends.len();
+        let requested_model = info.model.as_deref();
+        // Multipart forms are forwarded untouched (no JSON model rewrite), so only match
+        // configured `--alias` rules on JSON requests.
+        let matched_alias = if info.is_multipart {
+            None
+        } else {
+            requested_model.and_then(|model| cfg.aliases.iter().find(|a| a.alias == model))
+        };
+        let backend_serves = |b: &BackendNode, model: &str| -> Option<bool> {
+            if let Some(alias) = matched_alias {
+                let cache = b.telemetry.models_cache();
+                if cache.model_ids.is_empty() {
+                    None
+                } else {
+                    Some(alias.matches_backend_models(&cache.model_ids))
+                }
+            } else {
+                b.telemetry.serves_model(model)
+            }
+        };
+
+        let mut healthy_idxs: Vec<usize> = Vec::with_capacity(num);
+        let mut sleeping_idxs: Vec<usize> = Vec::with_capacity(num);
+        for (i, b) in self.backends.iter().enumerate() {
+            if (exclude_mask & (1u64 << i)) != 0 || b.is_draining() {
+                continue;
+            }
+            match b.telemetry.health() {
+                HealthState::Healthy => healthy_idxs.push(i),
+                HealthState::Sleeping => sleeping_idxs.push(i),
+                HealthState::Unhealthy => {}
+            }
+        }
+        let (using_sleeping_fallback, mut eligible) = if !healthy_idxs.is_empty() {
+            (false, healthy_idxs)
+        } else if !sleeping_idxs.is_empty() {
+            (true, sleeping_idxs)
+        } else {
+            return None;
+        };
+
+        if let Some(model) = requested_model {
+            let capable: Vec<usize> = eligible
+                .iter()
+                .copied()
+                .filter(|&i| backend_serves(&self.backends[i], model) == Some(true))
+                .collect();
+            if !capable.is_empty() {
+                eligible = capable;
+            } else {
+                let any_known_serves = self
+                    .backends
+                    .iter()
+                    .any(|b| backend_serves(b, model) == Some(true));
+                let all_eligible_know_models = eligible
+                    .iter()
+                    .all(|&i| backend_serves(&self.backends[i], model).is_some());
+                if any_known_serves && all_eligible_know_models {
+                    return None;
+                }
+            }
+        }
+
+        // Narrow to backends whose discovered adapters can resolve all requested adapter specs.
+        // If NO backend anywhere knows the requested adapters (unknown/duplicate adapter),
+        // keep eligible backends so upstream Helios returns its canonical HTTP 400 error.
+        // If a known-capable backend exists but is currently unavailable/draining/excluded
+        // and all remaining eligible backends report `/v1/adapters` without it, fail closed
+        // with `None` (HTTP 503) instead of returning a bogus HTTP 400 from an uncapable peer.
+        let mut resolved_cohorts: Vec<Option<CanonicalCohort>> = vec![None; num];
+        let mut has_nonempty_specs = false;
+        if let Ok(ref specs) = info.adapters {
+            has_nonempty_specs = !specs.is_empty();
+            let mut capable_adapter_backends = Vec::new();
+            for &idx in &eligible {
+                let cache = self.backends[idx].telemetry.adapters_cache();
+                if let Some(cohort) = cache.resolve_cohort(specs) {
+                    resolved_cohorts[idx] = Some(cohort);
+                    if !specs.is_empty() {
+                        capable_adapter_backends.push(idx);
+                    }
+                }
+            }
+            if !capable_adapter_backends.is_empty() {
+                eligible = capable_adapter_backends;
+            } else if has_nonempty_specs {
+                let any_known_resolves = self.backends.iter().any(|b| {
+                    let c = b.telemetry.adapters_cache();
+                    c.supported && c.resolve_cohort(specs).is_some()
+                });
+                let all_eligible_supported = eligible
+                    .iter()
+                    .all(|&i| self.backends[i].telemetry.adapters_cache().supported);
+                if any_known_resolves && all_eligible_supported {
+                    return None;
+                }
+            }
+        }
+
+        // True when at least one eligible backend has adapters installed or active so pure-Base
+        // replicas (`supported == true`, empty descriptors) still earn Base-cohort affinity and
+        // protect adapter-patched peers from unnecessary full-drain VMM reloads.
+        let fleet_has_adapters = eligible.iter().any(|&i| {
+            let b = &self.backends[i];
+            !b.telemetry.adapters_cache().descriptors.is_empty()
+                || !b.effective_active_cohort().is_base()
+        });
+
+        struct AdapterCand {
+            idx: usize,
+            weight: f64,
+            effective_active: u64,
+            projected_norm_load: f64,
+            routed_total: u64,
+            exact_cohort_match: bool,
+            resolved: Option<CanonicalCohort>,
+            adapters_supported: bool,
+            score: f64,
+        }
+
+        let mut cands = Vec::with_capacity(eligible.len());
+        for &idx in &eligible {
+            let b = &self.backends[idx];
+            let weight = b.weight();
+            let router_inflight = b.inflight_requests() as u64;
+            let snap = b.telemetry.snapshot();
+            let completed_since_scrape = snap
+                .completions_total
+                .saturating_sub(snap.scrape_completions_baseline);
+            let effective_active = if snap.flare.scraped {
+                router_inflight.saturating_add(snap.external_active_requests)
+            } else {
+                router_inflight
+            };
+            let projected_norm_load = (effective_active as f64 + 1.0) / weight;
+            let is_saturated = is_backend_saturated(
+                &snap,
+                router_inflight,
+                effective_active,
+                completed_since_scrape,
+            );
+            let sat_penalty = if is_saturated { 100_000.0 } else { 0.0 };
+            let load_cost = projected_norm_load * 10.0;
+            let queue_cost = if snap.flare.scraped {
+                (snap.flare.pending_requests as f64) * 35.0
+            } else {
+                0.0
+            };
+
+            let cache = b.telemetry.adapters_cache();
+            let resolved = resolved_cohorts[idx].take();
+            let has_controller_context =
+                cache.supported && (has_nonempty_specs || fleet_has_adapters);
+            let mut exact_cohort_match = false;
+            let mut cohort_credit = 0.0;
+            if has_controller_context && let Some(ref target) = resolved {
+                let active_now = b.effective_active_cohort();
+                if active_now == *target {
+                    exact_cohort_match = true;
+                    cohort_credit = 80.0;
+                } else if !target.is_base() && cache.all_modules_loaded(target) {
+                    cohort_credit = 20.0;
+                }
+            }
+
+            cands.push(AdapterCand {
+                idx,
+                weight,
+                effective_active,
+                projected_norm_load,
+                routed_total: b.routed_total.load(Ordering::Relaxed),
+                exact_cohort_match,
+                resolved,
+                adapters_supported: cache.supported,
+                score: sat_penalty + load_cost + queue_cost - cohort_credit,
+            });
+        }
+
+        let cursor = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
+        let mut best_pos = 0usize;
+        for pos in 1..cands.len() {
+            let a = &cands[pos];
+            let b = &cands[best_pos];
+            let better = if (a.score - b.score).abs() > 1e-6 {
+                a.score < b.score
+            } else if (a.projected_norm_load - b.projected_norm_load).abs() > 1e-9 {
+                a.projected_norm_load < b.projected_norm_load
+            } else if (a.weight - b.weight).abs() > 1e-9 {
+                a.weight > b.weight
+            } else if a.effective_active != b.effective_active {
+                a.effective_active < b.effective_active
+            } else if a.routed_total != b.routed_total {
+                a.routed_total < b.routed_total
+            } else {
+                let da = (a.idx + num - (cursor % num)) % num;
+                let db = (b.idx + num - (cursor % num)) % num;
+                da < db
+            };
+            if better {
+                best_pos = pos;
+            }
+        }
+
+        let chosen = &cands[best_pos];
+        let reason = if exclude_mask != 0 || using_sleeping_fallback {
+            RouteReason::Fallback
+        } else if chosen.exact_cohort_match {
+            RouteReason::AdapterCohort
+        } else {
+            RouteReason::LeastLoaded
+        };
+        let backend_idx = chosen.idx;
+        let backend = &self.backends[backend_idx];
+        let optimistic_cohort_rollback = if chosen.adapters_supported
+            && let Some(ref cohort) = chosen.resolved
+        {
+            Some(backend.set_optimistic_cohort(cohort.clone()))
+        } else {
+            None
+        };
+        backend.inflight_requests.fetch_add(1, Ordering::AcqRel);
+        backend.telemetry.record_router_dispatch();
+        backend.record_reason(reason);
+        if exclude_mask != 0 {
+            backend.failovers_total.fetch_add(1, Ordering::Relaxed);
+        }
+
+        Some(RequestLease {
+            router: Arc::clone(self),
+            backend_idx,
+            reason,
+            prefill_tokens: 0,
+            prefill_released: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+            dispatched_at: Instant::now(),
+            prefix_analysis: None,
+            optimistic_cohort_rollback,
         })
     }
 
@@ -1375,6 +1772,7 @@ impl Router {
                     completed: AtomicBool::new(false),
                     dispatched_at: Instant::now(),
                     prefix_analysis: analysis,
+                    optimistic_cohort_rollback: None,
                 });
             }
         }
@@ -1438,6 +1836,7 @@ impl Router {
             idx: usize,
             weight: f64,
             snap: TelemetrySnapshot,
+            selene_scope_id: Option<String>,
             effective_active: u64,
             projected_norm_load: f64,
             prefill_tokens: u64,
@@ -1458,6 +1857,10 @@ impl Router {
             let weight = b.weight();
             let router_inflight = b.inflight_requests() as u64;
             let snap = b.telemetry.snapshot();
+            let selene_scope_id = b
+                .telemetry
+                .selene_scope()
+                .and_then(|s| s.ready_scope_id().map(str::to_owned));
             let completed_since_scrape = snap
                 .completions_total
                 .saturating_sub(snap.scrape_completions_baseline);
@@ -1470,7 +1873,14 @@ impl Router {
             min_projected_norm_load = min_projected_norm_load.min(projected_norm_load);
 
             let prefill_tokens = b.inflight_prefill_tokens();
-            let is_prefill_busy = threshold > 0 && prefill_tokens >= threshold;
+            // On healthy disaggregated Decode backends (delegating prefill off-GPU without
+            // local infra fallbacks or strict handoff failures), remote PrefillHandoff does
+            // not stall local token decode.
+            let remote_prefill_healthy = snap.disaggregated_decode
+                && snap.recent_handoff_fallbacks == 0
+                && snap.recent_handoff_strict_failures == 0;
+            let is_prefill_busy =
+                threshold > 0 && prefill_tokens >= threshold && !remote_prefill_healthy;
             let is_saturated = is_backend_saturated(
                 &snap,
                 router_inflight,
@@ -1485,6 +1895,7 @@ impl Router {
                 idx,
                 weight,
                 snap,
+                selene_scope_id,
                 effective_active,
                 projected_norm_load,
                 prefill_tokens,
@@ -1497,12 +1908,63 @@ impl Router {
             });
         }
 
+        // Auto-discover shared Selene pool groups from matching ready `scope_id` values.
+        let mut selene_scope_counts: HashMap<String, usize> = HashMap::new();
+        let mut selene_min_norm_load: HashMap<String, f64> = HashMap::new();
+        let mut selene_any_idle_prefill: HashMap<String, bool> = HashMap::new();
+        let mut selene_best_prefix: HashMap<String, PrefixMatch> = HashMap::new();
+        for c in &cands {
+            if let Some(ref sid) = c.selene_scope_id {
+                if !c.is_saturated {
+                    *selene_scope_counts.entry(sid.clone()).or_insert(0) += 1;
+                    let entry_min = selene_min_norm_load
+                        .entry(sid.clone())
+                        .or_insert(f64::INFINITY);
+                    if c.projected_norm_load < *entry_min {
+                        *entry_min = c.projected_norm_load;
+                    }
+                    if !c.is_prefill_busy {
+                        selene_any_idle_prefill.insert(sid.clone(), true);
+                    }
+                }
+                if c.pmatch.matched_blocks > 0 || c.pmatch.matched_bytes > 0 {
+                    let best = selene_best_prefix.entry(sid.clone()).or_default();
+                    if c.pmatch.matched_blocks > best.matched_blocks
+                        || (c.pmatch.matched_blocks == best.matched_blocks
+                            && c.pmatch.matched_bytes > best.matched_bytes)
+                    {
+                        *best = c.pmatch;
+                    }
+                }
+            }
+        }
+
         // Step 4: Score every eligible backend transparently.
-        let max_imbalance = cfg.effective_max_prefix_imbalance();
+        let global_max_imbalance = cfg.effective_max_prefix_imbalance();
         let is_over_imbalance = |c: &Candidate| -> bool {
-            let weighted_imbalance =
+            let weighted_global_imbalance =
                 (c.effective_active as f64 + 1.0) - min_projected_norm_load * c.weight;
-            max_imbalance > 0 && (weighted_imbalance + 1e-9) >= max_imbalance as f64
+            let global_over = global_max_imbalance > 0
+                && (weighted_global_imbalance + 1e-9) >= global_max_imbalance as f64;
+            if global_over {
+                return true;
+            }
+            // Auto-discovered shared Selene pools tighten spillover to imbalance=1 strictly
+            // against pool-local peers sharing the same `scope_id` (never against unrelated pools).
+            if cfg.max_prefix_imbalance.is_none()
+                && !cfg.shared_selene
+                && let Some(sid) = c.selene_scope_id.as_deref()
+                && selene_scope_counts.get(sid).copied().unwrap_or(0) >= 2
+                && let Some(&pool_min) = selene_min_norm_load.get(sid)
+                && pool_min.is_finite()
+            {
+                let weighted_pool_imbalance =
+                    (c.effective_active as f64 + 1.0) - pool_min * c.weight;
+                if (weighted_pool_imbalance + 1e-9) >= 1.0 {
+                    return true;
+                }
+            }
+            false
         };
         let any_non_prefill_busy_within_imbalance = cands
             .iter()
@@ -1517,6 +1979,12 @@ impl Router {
                     + (snap.flare.swapped_requests as f64) * 80.0
                     + (snap.flare.host_cache_inbound_waiting as f64) * 12.0
                     + (snap.recent_host_cache_refusals.min(20) as f64) * 15.0
+            } else {
+                0.0
+            };
+            let handoff_cost = if snap.flare.scraped {
+                (snap.recent_handoff_strict_failures.min(20) as f64) * 120.0
+                    + (snap.recent_handoff_fallbacks.min(20) as f64) * 25.0
             } else {
                 0.0
             };
@@ -1539,6 +2007,21 @@ impl Router {
             };
 
             let over_imbalance = is_over_imbalance(c);
+            let should_spill_selene = if cfg.shared_selene {
+                c.projected_norm_load > min_projected_norm_load + 1e-9 || c.is_prefill_busy
+            } else if let Some(sid) = c.selene_scope_id.as_deref()
+                && selene_scope_counts.get(sid).copied().unwrap_or(0) >= 2
+            {
+                let peer_min = selene_min_norm_load
+                    .get(sid)
+                    .copied()
+                    .unwrap_or(f64::INFINITY);
+                let peer_idle_pf = selene_any_idle_prefill.get(sid).copied().unwrap_or(false);
+                c.projected_norm_load > peer_min + 1e-9 || (c.is_prefill_busy && peer_idle_pf)
+            } else {
+                false
+            };
+
             let prefix_credit = match cfg.policy {
                 RoutingPolicy::LeastLoaded => 0.0,
                 RoutingPolicy::Prefix | RoutingPolicy::SoftPd => {
@@ -1562,18 +2045,38 @@ impl Router {
                             } else {
                                 raw_credit
                             };
-                            // With --shared-selene, scale down prefix stickiness when the
-                            // sticky backend is busy or prefilling so idle peers can absorb
-                            // traffic using ~99.7% Selene cross-pair KV restore.
-                            if cfg.shared_selene
-                                && (c.projected_norm_load > min_projected_norm_load + 1e-9
-                                    || c.is_prefill_busy)
-                            {
+                            // With --shared-selene or auto-detected matching Selene `scope_id`,
+                            // scale down stickiness when a same-pool peer is less loaded or idle
+                            // so peers absorb traffic using ~99.8% Selene cross-pair KV restore.
+                            if should_spill_selene {
                                 kv_adjusted * 0.10
                             } else {
                                 kv_adjusted
                             }
                         }
+                    } else if !over_imbalance
+                        && let Some(sid) = c.selene_scope_id.as_deref()
+                        && let Some(pool_match) = selene_best_prefix.get(sid)
+                        && (pool_match.matched_blocks > 0 || pool_match.matched_bytes > 0)
+                    {
+                        // Secondary Selene-restore affinity: keep spillover inside the matching
+                        // shared-Selene pool ahead of unrelated cold pools while remaining strictly
+                        // smaller than direct local GPU prefix stickiness.
+                        let matched_ratio = if pool_match.total_blocks > 0 {
+                            (pool_match.matched_blocks as f64 / pool_match.total_blocks as f64)
+                                .clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let raw_credit = 30.0
+                            + matched_ratio * 50.0
+                            + (pool_match.matched_blocks.min(256) as f64) * 0.25;
+                        let kv_adjusted = if c.snap.kv_eviction_pressure {
+                            raw_credit * 0.35
+                        } else {
+                            raw_credit
+                        };
+                        kv_adjusted * 0.30
                     } else {
                         0.0
                     }
@@ -1581,7 +2084,8 @@ impl Router {
             };
 
             let base_score =
-                sat_penalty + load_cost + queue_cost + kv_cost + preemption_cost - prefix_credit;
+                sat_penalty + load_cost + queue_cost + handoff_cost + kv_cost + preemption_cost
+                    - prefix_credit;
 
             let soft_pd_penalty = if cfg.policy == RoutingPolicy::SoftPd
                 && c.is_prefill_busy
@@ -1690,6 +2194,7 @@ impl Router {
             completed: AtomicBool::new(false),
             dispatched_at: Instant::now(),
             prefix_analysis: analysis,
+            optimistic_cohort_rollback: None,
         })
     }
 
@@ -1702,6 +2207,7 @@ impl Router {
         let mut total_prefix_hits = 0u64;
         let mut total_response_pins = 0u64;
         let mut total_continuation_pins = 0u64;
+        let mut total_adapter_cohort_hits = 0u64;
         let mut total_soft_pd_steers = 0u64;
         let mut healthy_backends = 0usize;
         let mut draining_backends = 0usize;
@@ -1719,7 +2225,11 @@ impl Router {
             let prefix_hits = b.routed_prefix_hit.load(Ordering::Relaxed);
             let response_pins = b.routed_response_pin.load(Ordering::Relaxed);
             let continuation_pins = b.routed_continuation_pin.load(Ordering::Relaxed);
+            let adapter_cohort_hits = b.routed_adapter_cohort.load(Ordering::Relaxed);
             let soft_pd = b.routed_soft_pd.load(Ordering::Relaxed);
+            let selene_scope = b.telemetry.selene_scope();
+            let active_cohort = b.effective_active_cohort();
+            let adapters_cache = b.telemetry.adapters_cache();
             let draining = b.is_draining();
             let decode_tps = round_tenths(snap.decode_tok_per_sec);
             let prefill_tps = round_tenths(snap.prefill_tok_per_sec);
@@ -1737,6 +2247,7 @@ impl Router {
             total_prefix_hits += prefix_hits;
             total_response_pins += response_pins;
             total_continuation_pins += continuation_pins;
+            total_adapter_cohort_hits += adapter_cohort_hits;
             total_soft_pd_steers += soft_pd;
             total_decode_tok_per_sec += decode_tps;
             total_prefill_tok_per_sec += prefill_tps;
@@ -1761,7 +2272,16 @@ impl Router {
                 "prefix_hits_total": prefix_hits,
                 "response_pins_total": response_pins,
                 "continuation_pins_total": continuation_pins,
+                "adapter_cohort_hits_total": adapter_cohort_hits,
                 "soft_pd_steers_total": soft_pd,
+                "disaggregated_decode": snap.disaggregated_decode,
+                "recent_handoff_fallbacks": snap.recent_handoff_fallbacks,
+                "recent_handoff_strict_failures": snap.recent_handoff_strict_failures,
+                "handoff_rpc_avg_ms": round_tenths(snap.handoff_rpc_avg_ms),
+                "selene_scope_ready": selene_scope.as_ref().is_some_and(|s| s.ready_scope_id().is_some()),
+                "selene_scope": selene_scope,
+                "adapters_count": adapters_cache.descriptors.len(),
+                "active_adapters_count": active_cohort.len(),
                 "least_loaded_total": b.routed_least_loaded.load(Ordering::Relaxed),
                 "fallback_total": b.routed_fallback.load(Ordering::Relaxed),
                 "failovers_total": b.failovers_total.load(Ordering::Relaxed),
@@ -1805,6 +2325,7 @@ impl Router {
             "total_prefix_hits": total_prefix_hits,
             "total_response_pins": total_response_pins,
             "total_continuation_pins": total_continuation_pins,
+            "total_adapter_cohort_hits": total_adapter_cohort_hits,
             "prefix_hit_rate": prefix_hit_rate,
             "total_soft_pd_steers": total_soft_pd_steers,
             "ttft": ttft,
@@ -1835,6 +2356,11 @@ impl Router {
                 out,
                 "iris_requests_total{{backend=\"{id}\",reason=\"continuation-pin\"}} {}",
                 b.routed_continuation_pin.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "iris_requests_total{{backend=\"{id}\",reason=\"adapter-cohort\"}} {}",
+                b.routed_adapter_cohort.load(Ordering::Relaxed)
             );
             let _ = writeln!(
                 out,
@@ -1889,6 +2415,19 @@ impl Router {
                 out,
                 "iris_continuation_pins_total{{backend=\"{id}\"}} {}",
                 b.routed_continuation_pin.load(Ordering::Relaxed)
+            );
+        }
+
+        out.push_str(
+            "# HELP iris_adapter_cohort_hits_total Total adapter requests matched to a backend's active VRAM cohort.\n",
+        );
+        out.push_str("# TYPE iris_adapter_cohort_hits_total counter\n");
+        for b in &self.backends {
+            let id = escape_prom_label(&b.id);
+            let _ = writeln!(
+                out,
+                "iris_adapter_cohort_hits_total{{backend=\"{id}\"}} {}",
+                b.routed_adapter_cohort.load(Ordering::Relaxed)
             );
         }
 
@@ -1951,6 +2490,32 @@ impl Router {
             let id = escape_prom_label(&b.id);
             let val = b.telemetry.restarts_total();
             let _ = writeln!(out, "iris_backend_restarts_total{{backend=\"{id}\"}} {val}");
+        }
+
+        out.push_str(
+            "# HELP iris_backend_disaggregated_decode Disaggregated Decode backend detection (1=disaggregated, 0=colocated).\n",
+        );
+        out.push_str("# TYPE iris_backend_disaggregated_decode gauge\n");
+        for b in &self.backends {
+            let id = escape_prom_label(&b.id);
+            let val = usize::from(b.telemetry.snapshot().disaggregated_decode);
+            let _ = writeln!(
+                out,
+                "iris_backend_disaggregated_decode{{backend=\"{id}\"}} {val}"
+            );
+        }
+
+        out.push_str(
+            "# HELP iris_backend_handoff_rpc_avg_seconds EWMA Decode-to-Prefill handoff RPC latency in seconds.\n",
+        );
+        out.push_str("# TYPE iris_backend_handoff_rpc_avg_seconds gauge\n");
+        for b in &self.backends {
+            let id = escape_prom_label(&b.id);
+            let secs = b.telemetry.snapshot().handoff_rpc_avg_ms / 1000.0;
+            let _ = writeln!(
+                out,
+                "iris_backend_handoff_rpc_avg_seconds{{backend=\"{id}\"}} {secs:.6}"
+            );
         }
 
         out.push_str(
@@ -2065,9 +2630,18 @@ pub struct RequestLease {
     completed: AtomicBool,
     dispatched_at: Instant,
     prefix_analysis: Option<PrefixAnalysis>,
+    optimistic_cohort_rollback: Option<(u64, Option<CanonicalCohort>)>,
 }
 
 impl RequestLease {
+    /// Revert the optimistic adapter cohort recorded on dispatch (called when TCP connect
+    /// fails or upstream returns a non-2xx status without activating the requested cohort).
+    pub fn rollback_optimistic_cohort(&mut self) {
+        if let Some((seq, prev)) = self.optimistic_cohort_rollback.take() {
+            self.backend().rollback_optimistic_cohort(seq, prev);
+        }
+    }
+
     pub fn backend(&self) -> &BackendNode {
         &self.router.backends[self.backend_idx]
     }

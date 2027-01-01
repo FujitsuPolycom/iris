@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod adapters;
 pub mod config;
 pub mod grpc;
 pub mod metrics;
