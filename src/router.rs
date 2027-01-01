@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::metrics::{AtomicTelemetry, HealthState, TelemetrySnapshot};
 use crate::prefix::{
-    DEFAULT_RESPONSE_PIN_LRU_ENTRIES, MAX_BACKENDS, PrefixAnalysis, PrefixIndex, PrefixMatch,
-    ResponsePinIndex, extract_request_model, extract_request_prefix,
-    extract_request_prefix_from_value,
+    DEFAULT_CONTINUATION_PIN_LRU_ENTRIES, DEFAULT_RESPONSE_PIN_LRU_ENTRIES, MAX_BACKENDS,
+    PrefixAnalysis, PrefixIndex, PrefixMatch, ResponsePinIndex, extract_request_model,
+    extract_request_prefix, extract_request_prefix_from_value,
 };
 
 /// Routing policy selected via `--policy`.
@@ -43,6 +43,7 @@ impl RoutingPolicy {
 pub enum RouteReason {
     PrefixHit,
     ResponsePin,
+    ContinuationPin,
     SoftPd,
     LeastLoaded,
     Fallback,
@@ -53,6 +54,7 @@ impl RouteReason {
         match self {
             Self::PrefixHit => "prefix-hit",
             Self::ResponsePin => "response-pin",
+            Self::ContinuationPin => "continuation-pin",
             Self::SoftPd => "soft-pd",
             Self::LeastLoaded => "least-loaded",
             Self::Fallback => "fallback",
@@ -644,6 +646,7 @@ pub struct BackendNode {
     pub routed_total: AtomicU64,
     pub routed_prefix_hit: AtomicU64,
     pub routed_response_pin: AtomicU64,
+    pub routed_continuation_pin: AtomicU64,
     pub routed_soft_pd: AtomicU64,
     pub routed_least_loaded: AtomicU64,
     pub routed_fallback: AtomicU64,
@@ -667,6 +670,7 @@ impl BackendNode {
             routed_total: AtomicU64::new(0),
             routed_prefix_hit: AtomicU64::new(0),
             routed_response_pin: AtomicU64::new(0),
+            routed_continuation_pin: AtomicU64::new(0),
             routed_soft_pd: AtomicU64::new(0),
             routed_least_loaded: AtomicU64::new(0),
             routed_fallback: AtomicU64::new(0),
@@ -734,6 +738,9 @@ impl BackendNode {
         match reason {
             RouteReason::PrefixHit => self.routed_prefix_hit.fetch_add(1, Ordering::Relaxed),
             RouteReason::ResponsePin => self.routed_response_pin.fetch_add(1, Ordering::Relaxed),
+            RouteReason::ContinuationPin => {
+                self.routed_continuation_pin.fetch_add(1, Ordering::Relaxed)
+            }
             RouteReason::SoftPd => self.routed_soft_pd.fetch_add(1, Ordering::Relaxed),
             RouteReason::LeastLoaded => self.routed_least_loaded.fetch_add(1, Ordering::Relaxed),
             RouteReason::Fallback => self.routed_fallback.fetch_add(1, Ordering::Relaxed),
@@ -941,6 +948,7 @@ pub struct Router {
     backends: Vec<Arc<BackendNode>>,
     prefix_index: PrefixIndex,
     response_pins: ResponsePinIndex,
+    continuation_pins: ResponsePinIndex,
     config: RwLock<Arc<RouterConfig>>,
     unhealthy_threshold_live: Arc<AtomicU32>,
     rr_cursor: AtomicUsize,
@@ -977,11 +985,13 @@ impl Router {
 
         let prefix_index = PrefixIndex::new(config.prefix_lru_entries);
         let response_pins = ResponsePinIndex::new(DEFAULT_RESPONSE_PIN_LRU_ENTRIES);
+        let continuation_pins = ResponsePinIndex::new(DEFAULT_CONTINUATION_PIN_LRU_ENTRIES);
         let unhealthy_threshold_live = Arc::new(AtomicU32::new(config.unhealthy_threshold.max(1)));
         Ok(Arc::new(Self {
             backends,
             prefix_index,
             response_pins,
+            continuation_pins,
             config: RwLock::new(Arc::new(config)),
             unhealthy_threshold_live,
             rr_cursor: AtomicUsize::new(0),
@@ -1014,6 +1024,10 @@ impl Router {
         &self.response_pins
     }
 
+    pub fn continuation_pins(&self) -> &ResponsePinIndex {
+        &self.continuation_pins
+    }
+
     /// Record ownership of a stateful `/v1/responses` ID on `backend_idx`.
     pub fn record_response_pin(&self, response_id: &str, backend_idx: usize) {
         if backend_idx < self.backends.len() {
@@ -1024,6 +1038,18 @@ impl Router {
     /// Remove a deleted `/v1/responses` ID from the pin table.
     pub fn remove_response_pin(&self, response_id: &str) {
         self.response_pins.remove(response_id);
+    }
+
+    /// Record ownership of a `flare.continuations.v1.ContinuationService` ID on `backend_idx`.
+    pub fn record_continuation_pin(&self, continuation_id: &str, backend_idx: usize) {
+        if backend_idx < self.backends.len() {
+            self.continuation_pins.insert(continuation_id, backend_idx);
+        }
+    }
+
+    /// Remove a deleted `ContinuationService` ID from the pin table.
+    pub fn remove_continuation_pin(&self, continuation_id: &str) {
+        self.continuation_pins.remove(continuation_id);
     }
 
     /// Count of routable healthy backends (`health == Healthy && !draining`).
@@ -1055,16 +1081,17 @@ impl Router {
         if let Some(backend) = self.backends.get(backend_idx) {
             self.prefix_index.clear_backend(backend_idx);
             self.response_pins.clear_backend(backend_idx);
+            self.continuation_pins.clear_backend(backend_idx);
             backend.prefix_clears_total.fetch_add(1, Ordering::Relaxed);
             eprintln!(
-                "iris detected restart on backend '{}'; cleared stale warm-prefix and response-pin entries",
+                "iris detected restart on backend '{}'; cleared stale warm-prefix, response-pin, and continuation-pin entries",
                 backend.id
             );
         }
     }
 
     /// Set or clear draining state for backend `id`, optionally clearing its warm prefix bits
-    /// and stateful `/v1/responses` pins.
+    /// and stateful `/v1/responses` + `ContinuationService` pins.
     pub fn set_backend_draining(
         &self,
         id: &str,
@@ -1078,6 +1105,7 @@ impl Router {
         if clear_prefix {
             self.prefix_index.clear_backend(backend.index);
             self.response_pins.clear_backend(backend.index);
+            self.continuation_pins.clear_backend(backend.index);
             backend.prefix_clears_total.fetch_add(1, Ordering::Relaxed);
         }
         Ok(BackendDrainStatus {
@@ -1218,6 +1246,46 @@ impl Router {
         exclude_mask: u64,
     ) -> Option<RequestLease> {
         self.acquire_inner(None, Some(response_id), true, exclude_mask)
+    }
+
+    /// Select the exact replica owning a `flare.continuations.v1.ContinuationService` ID.
+    /// Returns `None` if unpinned, excluded, unhealthy, or draining when `!allow_draining_pin`.
+    pub fn acquire_for_continuation_id(
+        self: &Arc<Self>,
+        continuation_id: &str,
+        allow_draining_pin: bool,
+        exclude_mask: u64,
+    ) -> Option<RequestLease> {
+        let num = self.backends.len();
+        let pinned_idx = self.continuation_pins.get(continuation_id)?;
+        if pinned_idx >= num || (exclude_mask & (1u64 << pinned_idx)) != 0 {
+            return None;
+        }
+        let b = &self.backends[pinned_idx];
+        let health = b.telemetry.health();
+        // Allow live Sleeping pinned owners on multi-backend clusters since Helios wakes them
+        // on Append/Session and stateful continuations cannot fall back to another replica.
+        let health_ok = (allow_draining_pin || !b.is_draining())
+            && matches!(health, HealthState::Healthy | HealthState::Sleeping);
+        if !health_ok {
+            return None;
+        }
+        b.inflight_requests.fetch_add(1, Ordering::AcqRel);
+        b.telemetry.record_router_dispatch();
+        b.record_reason(RouteReason::ContinuationPin);
+        if exclude_mask != 0 {
+            b.failovers_total.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(RequestLease {
+            router: Arc::clone(self),
+            backend_idx: pinned_idx,
+            reason: RouteReason::ContinuationPin,
+            prefill_tokens: 0,
+            prefill_released: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+            dispatched_at: Instant::now(),
+            prefix_analysis: None,
+        })
     }
 
     fn acquire_inner(
@@ -1633,6 +1701,7 @@ impl Router {
         let mut total_routed = 0u64;
         let mut total_prefix_hits = 0u64;
         let mut total_response_pins = 0u64;
+        let mut total_continuation_pins = 0u64;
         let mut total_soft_pd_steers = 0u64;
         let mut healthy_backends = 0usize;
         let mut draining_backends = 0usize;
@@ -1649,6 +1718,7 @@ impl Router {
             let routed = b.routed_total.load(Ordering::Relaxed);
             let prefix_hits = b.routed_prefix_hit.load(Ordering::Relaxed);
             let response_pins = b.routed_response_pin.load(Ordering::Relaxed);
+            let continuation_pins = b.routed_continuation_pin.load(Ordering::Relaxed);
             let soft_pd = b.routed_soft_pd.load(Ordering::Relaxed);
             let draining = b.is_draining();
             let decode_tps = round_tenths(snap.decode_tok_per_sec);
@@ -1666,6 +1736,7 @@ impl Router {
             total_routed += routed;
             total_prefix_hits += prefix_hits;
             total_response_pins += response_pins;
+            total_continuation_pins += continuation_pins;
             total_soft_pd_steers += soft_pd;
             total_decode_tok_per_sec += decode_tps;
             total_prefill_tok_per_sec += prefill_tps;
@@ -1689,6 +1760,7 @@ impl Router {
                 "routed_total": routed,
                 "prefix_hits_total": prefix_hits,
                 "response_pins_total": response_pins,
+                "continuation_pins_total": continuation_pins,
                 "soft_pd_steers_total": soft_pd,
                 "least_loaded_total": b.routed_least_loaded.load(Ordering::Relaxed),
                 "fallback_total": b.routed_fallback.load(Ordering::Relaxed),
@@ -1722,6 +1794,8 @@ impl Router {
             "prefix_lru_capacity": self.prefix_index.capacity(),
             "response_pin_lru_entries": self.response_pins.len(),
             "response_pin_lru_capacity": self.response_pins.capacity(),
+            "continuation_pin_lru_entries": self.continuation_pins.len(),
+            "continuation_pin_lru_capacity": self.continuation_pins.capacity(),
             "total_inflight_requests": total_inflight_requests,
             "total_inflight_prefill_tokens": total_inflight_prefill_tokens,
             "total_decode_tok_per_sec": round_tenths(total_decode_tok_per_sec),
@@ -1730,6 +1804,7 @@ impl Router {
             "total_routed": total_routed,
             "total_prefix_hits": total_prefix_hits,
             "total_response_pins": total_response_pins,
+            "total_continuation_pins": total_continuation_pins,
             "prefix_hit_rate": prefix_hit_rate,
             "total_soft_pd_steers": total_soft_pd_steers,
             "ttft": ttft,
@@ -1755,6 +1830,11 @@ impl Router {
                 out,
                 "iris_requests_total{{backend=\"{id}\",reason=\"response-pin\"}} {}",
                 b.routed_response_pin.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "iris_requests_total{{backend=\"{id}\",reason=\"continuation-pin\"}} {}",
+                b.routed_continuation_pin.load(Ordering::Relaxed)
             );
             let _ = writeln!(
                 out,
@@ -1796,6 +1876,19 @@ impl Router {
                 out,
                 "iris_response_pins_total{{backend=\"{id}\"}} {}",
                 b.routed_response_pin.load(Ordering::Relaxed)
+            );
+        }
+
+        out.push_str(
+            "# HELP iris_continuation_pins_total Total stateful ContinuationService gRPC pinned requests routed per backend.\n",
+        );
+        out.push_str("# TYPE iris_continuation_pins_total counter\n");
+        for b in &self.backends {
+            let id = escape_prom_label(&b.id);
+            let _ = writeln!(
+                out,
+                "iris_continuation_pins_total{{backend=\"{id}\"}} {}",
+                b.routed_continuation_pin.load(Ordering::Relaxed)
             );
         }
 
@@ -1874,6 +1967,16 @@ impl Router {
             out,
             "iris_response_pin_lru_entries {}",
             self.response_pins.len()
+        );
+
+        out.push_str(
+            "# HELP iris_continuation_pin_lru_entries Active entries in the ContinuationService gRPC pin LRU index.\n",
+        );
+        out.push_str("# TYPE iris_continuation_pin_lru_entries gauge\n");
+        let _ = writeln!(
+            out,
+            "iris_continuation_pin_lru_entries {}",
+            self.continuation_pins.len()
         );
 
         out.push_str("# HELP iris_ttft_seconds Time to first upstream response byte in seconds.\n");

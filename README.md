@@ -1,14 +1,14 @@
 # iris
 
-A lean, pure-Rust, HyperFlare-native prefix-aware and Soft-PD (Prefill-Decode isolation) HTTP/1.1 + SSE load balancer with a live multi-cluster TUI (`iris top`).
+A lean, pure-Rust, HyperFlare-native prefix-aware and Soft-PD (Prefill-Decode isolation) HTTP/1.1 + HTTP/2 (`h2c`) gRPC + SSE load balancer with a live multi-cluster TUI (`iris top`).
 
 `Apache-2.0` · Rust `2024` (MSRV `1.88`) · `#![forbid(unsafe_code)]` · **11 direct core crates** (`--no-default-features`)
 
 ## Features
 
 - **Prefix-Sticky + Soft-PD scheduling:** Chained 256-byte BLAKE3 prefix blocks + multi-turn anchors (zero-copy base64 image hashing, single-pass JSON), TTFT prefill release, weighted heterogeneous tiers (`weight=W`), `--shared-selene` spillover, and Selene intake backpressure avoidance.
-- **Auto restart recovery & adaptive KV feedback:** Detects upstream `flare` restarts (`flare_uptime_seconds` or monotonic counter drops), auto-clears only that backend's prefix LRU and `/v1/responses` pins and refreshes `/v1/models`, and dials down prefix stickiness (`0.35×`) under KV eviction thrash (`>90%` KV).
-- **Zero-copy HTTP/1.1 + SSE, stateful `/v1/responses` & browser compat:** Automatic pre-response failover, merged `/v1/models` (summed `flare.max_concurrency`), bounded LRU replica pinning for `/v1/responses` (`previous_response_id` + `GET`/`DELETE`/`cancel`/`input_items`), strips browser `Origin` / `Sec-Fetch-*` headers for Helios `v0.7.10+`, graceful `SIGTERM` stream draining (`--shutdown-timeout-ms`), end-to-end `x-request-id` tracing, and `x-iris-backend` / `x-iris-reason` headers.
+- **Auto restart recovery & adaptive KV feedback:** Detects upstream `flare` restarts (`flare_uptime_seconds` or monotonic counter drops), auto-clears only that backend's prefix LRU, `/v1/responses` pins, and `ContinuationService` pins and refreshes `/v1/models`, and dials down prefix stickiness (`0.35×`) under KV eviction thrash (`>90%` KV).
+- **Zero-copy HTTP/1.1 + HTTP/2 (`h2c`) gRPC + SSE & browser compat:** Automatic pre-response failover, merged `/v1/models` (summed `flare.max_concurrency`), bounded LRU replica pinning for `/v1/responses` (`previous_response_id` + `GET`/`DELETE`/`cancel`/`input_items`) and `flare code` gRPC (`/flare.continuations.v1.ContinuationService/*`, including streaming `Append` and bidirectional `Session`), strips browser `Origin` / `Sec-Fetch-*` headers for Helios `v0.7.10+`, graceful `SIGTERM` stream draining (`--shutdown-timeout-ms`), end-to-end `x-request-id` tracing, and `x-iris-backend` / `x-iris-reason` headers.
 - **Model aliases & live ops:** Single, multi-target (`|`), and wildcard (`*`) aliases with default `core_parameters`; opt-in fail-closed admin drain/undrain (`--admin-listen` / `--admin-token-file` / `IRIS_ADMIN_TOKEN`); declarative `--config iris.json` with atomic `SIGHUP` / `POST /admin/reload`.
 - **Full Flare `/metrics` aggregation & `iris top`:** Aggregated Prometheus & JSON (`?format=json`) metrics plus an interactive multi-cluster TUI with 1-key node drain/undrain and selectable themes.
 
@@ -18,7 +18,7 @@ Download verified prebuilt binaries (`x86_64` & `aarch64` Linux full/headless bu
 
 ```bash
 ARCH=$(uname -m)
-curl -fsSL "https://github.com/FujitsuPolycom/iris/releases/download/v0.8.0/iris-v0.8.0-${ARCH}-unknown-linux-gnu.tar.gz" \
+curl -fsSL "https://github.com/FujitsuPolycom/iris/releases/download/v0.9.0/iris-v0.9.0-${ARCH}-unknown-linux-gnu.tar.gz" \
   | tar -xz -C /tmp iris
 sudo install -m 0755 /tmp/iris /usr/local/bin/iris && rm -f /tmp/iris
 ```
@@ -63,7 +63,7 @@ Declarative JSON config (`iris --config iris.json`) supports live reload via `ki
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--config <PATH>` | *(none)* | JSON config file (live-reloadable via `SIGHUP` / `POST /admin/reload`) |
-| `--listen <ADDR>` | `0.0.0.0:8050` | Proxy HTTP/1.1 bind address |
+| `--listen <ADDR>` | `0.0.0.0:8050` | Proxy HTTP/1.1 + HTTP/2 (`h2c`) bind address |
 | `--admin-listen <ADDR>` | *(disabled)* | Dedicated admin listener (non-loopback requires `IRIS_ADMIN_TOKEN` or `--admin-token-file`) |
 | `--admin-token-file <PATH>` | *(disabled)* | Bearer token file (overridden by `IRIS_ADMIN_TOKEN`; also enables `/admin/*` on `--listen`) |
 | `--backend <SPEC>` | *(required)* | `[name=]http://host:port[,weight=W][,draining=true]` (repeatable) |
@@ -77,7 +77,7 @@ Declarative JSON config (`iris --config iris.json`) supports live reload via `ki
 | `--connect-timeout-ms` / `--shutdown-timeout-ms` | `5000` / `30000` | Upstream connect timeout / graceful `SIGTERM` drain window |
 | `--max-body-bytes` / `--unhealthy-threshold` | `256 MiB` / `3` | Request body limit / consecutive failed probes before unhealthy |
 
-- **Proxy:** `POST /v1/{chat/completions,completions,responses}`, `* /v1/*`, `GET /v1/models`, `GET /health[z]`, `GET /status`, `GET /metrics[?format=json]`
+- **Proxy:** `POST /v1/{chat/completions,completions,responses}`, `* /v1/*`, `POST /flare.continuations.v1.ContinuationService/*` (`h2c` HTTP/2 gRPC; multi-backend `Session` routes on Frame 1 or `x-iris-continuation-id` metadata, optional `x-iris-model` for unpinned RPCs), `GET /v1/models`, `GET /health[z]`, `GET /status`, `GET /metrics[?format=json]`
 - **Admin (opt-in, TLS-free — bind loopback or front with SSH/Tailscale/TLS):** `GET /admin/backends`, `POST /admin/backends/{id}/drain[?clear_prefix=true]`, `POST /admin/backends/{id}/undrain`, `POST /admin/reload`
 
 ## Live Dashboard (`iris top`)

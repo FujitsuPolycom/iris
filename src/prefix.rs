@@ -18,6 +18,9 @@ pub const DEFAULT_PREFIX_LRU_ENTRIES: usize = 32_768;
 /// Default bounded LRU capacity for stateful `/v1/responses` replica pins.
 pub const DEFAULT_RESPONSE_PIN_LRU_ENTRIES: usize = 8_192;
 
+/// Default bounded LRU capacity for `flare.continuations.v1.ContinuationService` pins.
+pub const DEFAULT_CONTINUATION_PIN_LRU_ENTRIES: usize = 8_192;
+
 /// Maximum accepted `/v1/responses` ID length for replica pinning.
 pub const MAX_RESPONSE_ID_LEN: usize = 256;
 
@@ -1583,6 +1586,18 @@ impl ResponsePinIndex {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(response_id)
+    }
+
+    /// Check whether `response_id` is present without mutating LRU recency order.
+    pub fn contains(&self, response_id: &str) -> bool {
+        if !is_valid_response_id(response_id) {
+            return false;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .index
+            .contains_key(response_id)
     }
 
     pub fn insert(&self, response_id: &str, backend_idx: usize) {

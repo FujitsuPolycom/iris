@@ -20,11 +20,11 @@ use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::task::JoinHandle;
@@ -126,6 +126,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub struct ProxyState {
     pub router: Arc<Router>,
     pub client: HttpClient,
+    pub h2c_client: HttpClient,
     pub config: ProxyConfig,
     shutting_down: AtomicBool,
     reload_lock: AsyncMutex<()>,
@@ -141,6 +142,14 @@ impl ProxyState {
         let client: HttpClient = Client::builder(TokioExecutor::new())
             .pool_max_idle_per_host(64)
             .pool_idle_timeout(Duration::from_secs(90))
+            .build(connector.clone());
+        let h2c_client: HttpClient = Client::builder(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .http2_only(true)
+            .http2_adaptive_window(true)
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true)
             .build(connector);
         let mut h = blake3::Hasher::new();
         h.update(b"iris-req-id-v1:");
@@ -163,6 +172,7 @@ impl ProxyState {
         Arc::new(Self {
             router,
             client,
+            h2c_client,
             config,
             shutting_down: AtomicBool::new(false),
             reload_lock: AsyncMutex::new(()),
@@ -735,10 +745,12 @@ impl Body for TrackedBody {
     }
 }
 
-/// Static-dispatch response body supporting both zero-copy upstream streams and local JSON/text.
+/// Static-dispatch response body supporting zero-copy HTTP/1.1 + SSE streams,
+/// HTTP/2 (`h2c`) gRPC streams (with trailers), and local JSON/text payloads.
 pub enum ProxyBody {
     Full(Option<Bytes>),
     Stream(TrackedBody),
+    Grpc(Box<crate::grpc::GrpcResponseBody>),
 }
 
 impl ProxyBody {
@@ -769,6 +781,7 @@ impl Body for ProxyBody {
                 None => Poll::Ready(None),
             },
             ProxyBody::Stream(tracked) => Pin::new(tracked).poll_frame(cx),
+            ProxyBody::Grpc(grpc) => Pin::new(&mut **grpc).poll_frame(cx),
         }
     }
 
@@ -776,6 +789,7 @@ impl Body for ProxyBody {
         match self {
             ProxyBody::Full(opt) => opt.is_none(),
             ProxyBody::Stream(tracked) => tracked.is_end_stream(),
+            ProxyBody::Grpc(grpc) => grpc.is_end_stream(),
         }
     }
 
@@ -784,6 +798,7 @@ impl Body for ProxyBody {
             ProxyBody::Full(Some(b)) => SizeHint::with_exact(b.len() as u64),
             ProxyBody::Full(None) => SizeHint::with_exact(0),
             ProxyBody::Stream(tracked) => tracked.size_hint(),
+            ProxyBody::Grpc(grpc) => grpc.size_hint(),
         }
     }
 }
@@ -839,9 +854,17 @@ fn spawn_connection(
                 )
             }
         });
-        let conn = http1::Builder::new()
-            .keep_alive(true)
-            .serve_connection(io, svc);
+        let mut builder = AutoServerBuilder::new(TokioExecutor::new());
+        builder.http1().keep_alive(true);
+        builder
+            .http2()
+            .timer(TokioTimer::new())
+            .adaptive_window(true)
+            .keep_alive_interval(Some(Duration::from_secs(30)))
+            .keep_alive_timeout(Duration::from_secs(15))
+            .max_concurrent_streams(crate::grpc::HTTP2_MAX_CONCURRENT_STREAMS)
+            .max_header_list_size(crate::grpc::HTTP2_MAX_HEADER_LIST_SIZE);
+        let conn = builder.serve_connection(io, svc);
         tokio::pin!(conn);
         tokio::select! {
             _ = &mut conn => {}
@@ -867,8 +890,8 @@ async fn wait_connections_drained(active: &AtomicUsize, drained: &Notify) {
     }
 }
 
-/// Run the `iris` HTTP/1.1 + SSE server until `shutdown` resolves, then gracefully drain
-/// active connections up to `state.config.shutdown_timeout`.
+/// Run the `iris` HTTP/1.1 + HTTP/2 (`h2c`) + SSE server until `shutdown` resolves, then
+/// gracefully drain active connections up to `state.config.shutdown_timeout`.
 pub async fn serve(
     listener: TcpListener,
     state: Arc<ProxyState>,
@@ -887,9 +910,9 @@ impl Drop for ScraperGuard {
     }
 }
 
-/// Run the `iris` HTTP/1.1 + SSE server with an optional dedicated `--admin-listen` listener,
-/// graceful connection draining on `shutdown`, and immediate exit if `force_shutdown` resolves
-/// during the drain window.
+/// Run the `iris` HTTP/1.1 + HTTP/2 (`h2c`) + SSE server with an optional dedicated
+/// `--admin-listen` listener, graceful connection draining on `shutdown`, and immediate exit
+/// if `force_shutdown` resolves during the drain window.
 pub async fn serve_with_admin(
     listener: TcpListener,
     admin_listener: Option<TcpListener>,
@@ -983,6 +1006,20 @@ async fn handle_request(
     if path == "/admin" || path.starts_with("/admin/") {
         let resp = handle_admin_request(state, &req, &method, &path, peer, is_admin_listener).await;
         return attach_request_id(resp, &request_id);
+    }
+
+    if path.starts_with(crate::grpc::GRPC_CONTINUATIONS_PREFIX) {
+        if is_admin_listener {
+            return attach_request_id(
+                json_error(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    &format!("Unknown admin endpoint: {method} {path}"),
+                ),
+                &request_id,
+            );
+        }
+        return crate::grpc::handle_continuations_grpc(state, req, request_id).await;
     }
 
     let resp = match (&method, path.as_str()) {
@@ -1707,7 +1744,10 @@ async fn handle_routed_proxy(
     )
 }
 
-fn attach_request_id(mut resp: Response<ProxyBody>, request_id: &str) -> Response<ProxyBody> {
+pub(crate) fn attach_request_id(
+    mut resp: Response<ProxyBody>,
+    request_id: &str,
+) -> Response<ProxyBody> {
     if let Ok(hv) = HeaderValue::from_str(request_id) {
         resp.headers_mut()
             .insert(HeaderName::from_static(HEADER_REQUEST_ID), hv);
@@ -1715,7 +1755,7 @@ fn attach_request_id(mut resp: Response<ProxyBody>, request_id: &str) -> Respons
     resp
 }
 
-fn collect_connection_headers(headers: &http::HeaderMap) -> HashSet<String> {
+pub(crate) fn collect_connection_headers(headers: &http::HeaderMap) -> HashSet<String> {
     let mut out = HashSet::new();
     for val in headers.get_all(CONNECTION) {
         if let Ok(s) = val.to_str() {
