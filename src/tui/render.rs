@@ -13,6 +13,7 @@ use ratatui::widgets::{
 };
 
 use crate::metrics::HealthState;
+use crate::router::RequestPriority;
 use crate::tui::model::{
     ActivityStyle, BackendStatus, GRAPH_WINDOW_SECS, HISTORY_LEN, NoticeKind, PendingConfirm,
     StatusSnapshot, TopApp, TopTheme, format_latency_ms, format_tok_rate, format_tokens,
@@ -1559,6 +1560,20 @@ fn format_alarm_cell(b: &BackendStatus, wide: bool, pal: &Palette) -> Cell<'stat
             pal.cyan,
         );
     }
+    if wide && !is_down && !b.draining {
+        if b.reserve > 0 {
+            if !parts.is_empty() {
+                parts.push(Span::raw(" "));
+            }
+            parts.push(Span::styled(format!("rsv:{}", b.reserve), pal.fg(pal.cyan)));
+        }
+        if b.soft_cap > 0 {
+            if !parts.is_empty() {
+                parts.push(Span::raw(" "));
+            }
+            parts.push(Span::styled(format!("cap:{}", b.soft_cap), pal.dim_style()));
+        }
+    }
     Cell::from(Line::from(parts))
 }
 
@@ -2027,11 +2042,18 @@ fn render_traffic_and_aliases_panel(
                 } else {
                     format!("[{}]", targets.join(", "))
                 };
-                let mut spans = vec![
-                    pal.pill(a.alias.clone(), pill_color),
-                    Span::styled(" → ", pal.bold(pal.amber)),
-                    Span::styled(target_str, pal.fg(pal.text)),
-                ];
+                let mut spans = vec![pal.pill(a.alias.clone(), pill_color)];
+                if let Some(prio) = a.default_priority {
+                    let prio_style = match prio {
+                        RequestPriority::High => pal.bold(pal.amber),
+                        RequestPriority::Normal => pal.fg(pal.cyan),
+                        RequestPriority::Low => pal.dim_style(),
+                    };
+                    spans.push(Span::raw(" "));
+                    spans.push(Span::styled(format!("[{}]", prio.as_str()), prio_style));
+                }
+                spans.push(Span::styled(" → ", pal.bold(pal.amber)));
+                spans.push(Span::styled(target_str, pal.fg(pal.text)));
                 if !a.core_parameters.is_empty() {
                     let mut keys: Vec<&String> = a.core_parameters.keys().collect();
                     keys.sort();

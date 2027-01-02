@@ -1744,6 +1744,20 @@ fn tui_renders_queue_depth_slush_badges_and_v010_backwards_compat() {
             "depth_normal": 5,
             "depth_low": 2
         },
+        "aliases": [
+            {
+                "alias": "interactive",
+                "target_model": "Model-Fast",
+                "target_models": ["Model-Fast", "Model-Bulk"],
+                "default_priority": "high"
+            },
+            {
+                "alias": "batch",
+                "target_model": "Model-Bulk",
+                "target_models": ["Model-Bulk"],
+                "default_priority": "low"
+            }
+        ],
         "backends": [
             {
                 "id": "6k-pair0",
@@ -1799,8 +1813,12 @@ fn tui_renders_queue_depth_slush_badges_and_v010_backwards_compat() {
         "healthy idle backend with soft_cap=8 must show cap badge:\n{wide_out}"
     );
     assert!(
-        wide_out.contains("e:3"),
-        "real alarm must take precedence over reserve badge:\n{wide_out}"
+        wide_out.contains("e:3 rsv:2"),
+        "real alarm must precede and keep rsv badge visible on active backends:\n{wide_out}"
+    );
+    assert!(
+        wide_out.contains("[high]") && wide_out.contains("[low]"),
+        "Aliases panel must show priority tags for aliases with default_priority:\n{wide_out}"
     );
 
     // Narrow 80x24 must also render `q 7` cleanly without panic or clipping.
@@ -1811,7 +1829,7 @@ fn tui_renders_queue_depth_slush_badges_and_v010_backwards_compat() {
     );
 
     // M4 regression: 112x32 and 120x32 with both large queue depth (q 64) and draining node
-    // must never clip `q 64` or drain count inside Card 1.
+    // must never clip `q 64` or drain count inside Card 1, and DRAIN row must not append rsv:2.
     let mut stress_snap = serde_json::from_str::<StatusSnapshot>(v11_json).unwrap();
     stress_snap.draining_backends = 1;
     stress_snap.backends[2].draining = true;
@@ -1828,6 +1846,10 @@ fn tui_renders_queue_depth_slush_badges_and_v010_backwards_compat() {
         assert!(
             out.contains("d 1") || out.contains("drn 1"),
             "{w}x{h} Card 1 must not clip drain count:\n{out}"
+        );
+        assert!(
+            !out.contains("DRAIN e:3 rsv:2"),
+            "{w}x{h} DRAIN row should omit passive rsv badge:\n{out}"
         );
     }
 }

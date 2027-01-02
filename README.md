@@ -22,7 +22,7 @@ Download verified prebuilt binaries (`x86_64` & `aarch64` Linux full/headless bu
 
 ```bash
 ARCH=$(uname -m)
-curl -fsSL "https://github.com/FujitsuPolycom/iris/releases/download/v0.11.0/iris-v0.11.0-${ARCH}-unknown-linux-gnu.tar.gz" \
+curl -fsSL "https://github.com/FujitsuPolycom/iris/releases/download/v0.11.1/iris-v0.11.1-${ARCH}-unknown-linux-gnu.tar.gz" \
   | tar -xz -C /tmp iris
 sudo install -m 0755 /tmp/iris /usr/local/bin/iris && rm -f /tmp/iris
 ```

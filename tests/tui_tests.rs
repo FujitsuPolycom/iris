@@ -52,6 +52,7 @@ fn sample_idle_4_backend_snapshot() -> StatusSnapshot {
             target_model: "Model-Fast-2.75bpw".to_owned(),
             target_models: vec!["Model-Fast-2.75bpw".to_owned(), "Model-Bulk-FP8".to_owned()],
             core_parameters: Default::default(),
+            default_priority: None,
         }],
         backends: vec![
             BackendStatus {

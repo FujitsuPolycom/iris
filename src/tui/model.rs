@@ -17,7 +17,7 @@ use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::{FlareMetrics, HealthState, HttpClient};
-use crate::router::{BackfillQueueStatus, TtftSummary, validate_backend_id};
+use crate::router::{BackfillQueueStatus, RequestPriority, TtftSummary, validate_backend_id};
 
 pub const DEFAULT_TOP_URL: &str = "http://127.0.0.1:8052";
 pub const DEFAULT_INTERVAL_MS: u64 = 250;
@@ -526,6 +526,8 @@ pub struct AliasStatus {
     pub target_model: String,
     pub target_models: Vec<String>,
     pub core_parameters: HashMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_priority: Option<RequestPriority>,
 }
 
 impl AliasStatus {
