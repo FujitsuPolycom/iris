@@ -1171,6 +1171,7 @@ pub enum PendingConfirm {
         target_idx: usize,
         target_label: String,
     },
+    Quit,
 }
 
 /// Parsed response from `POST /admin/backends/{id}/{drain|undrain}` matching `BackendDrainStatus`.
@@ -1732,6 +1733,9 @@ impl TopApp {
                                 Some(Duration::from_secs(3)),
                             );
                         }
+                        PendingConfirm::Quit => {
+                            return TopAction::Quit;
+                        }
                     }
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -1747,7 +1751,9 @@ impl TopApp {
             return TopAction::None;
         }
         match key.code {
-            KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => return TopAction::Quit,
+            KeyCode::Char('q') | KeyCode::Char('Q') => {
+                self.pending_confirm = Some(PendingConfirm::Quit);
+            }
             KeyCode::Tab | KeyCode::Char(']') => {
                 self.next_target();
             }

@@ -22,7 +22,7 @@ Download verified prebuilt binaries (`x86_64` & `aarch64` Linux full/headless bu
 
 ```bash
 ARCH=$(uname -m)
-curl -fsSL "https://github.com/FujitsuPolycom/iris/releases/download/v0.11.1/iris-v0.11.1-${ARCH}-unknown-linux-gnu.tar.gz" \
+curl -fsSL "https://github.com/FujitsuPolycom/iris/releases/download/v0.11.2/iris-v0.11.2-${ARCH}-unknown-linux-gnu.tar.gz" \
   | tar -xz -C /tmp iris
 sudo install -m 0755 /tmp/iris /usr/local/bin/iris && rm -f /tmp/iris
 ```
@@ -113,7 +113,7 @@ iris top http://192.0.2.10:8055 --once --no-color
 | `--interval-ms` / `--once` / `--no-color` | Poll rate (`100..=10000` ms, default `250`), single-frame stdout dump, monochrome |
 | `↑`/`↓` · `j`/`k` · `d` · `D` | Select backend (`▸`) · toggle OFF (`drain`) / ON (`undrain`) · drain + clear prefix LRU *(confirms with `y`/`Enter`)* |
 | `Tab` / `1`–`9` · `f` · `s` | Switch cluster tabs · toggle wide/compact · cycle sort (`order`/`load`/`weight`/`id`) |
-| `p`/`Space` · `r` · `+`/`-` · `q` | Pause · reset activity history & peaks *(confirms with `y`/`Enter`)* · adjust rate · quit |
+| `p`/`Space` · `r` · `+`/`-` · `q` | Pause · reset activity history & peaks *(confirms with `y`/`Enter`)* · adjust rate · quit *(confirms with `y`/`Enter`; `Ctrl+C` exits immediately)* |
 
 ## Embed & Test
 

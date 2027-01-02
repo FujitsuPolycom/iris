@@ -297,7 +297,14 @@ impl Palette {
 pub fn draw(frame: &mut ratatui::Frame<'_>, app: &TopApp) {
     let area = frame.area();
     if area.width < 20 || area.height < 8 {
-        let msg = Paragraph::new("iris top: terminal too small")
+        let text = if !app.once_mode && matches!(app.pending_confirm, Some(PendingConfirm::Quit)) {
+            "Quit iris top? [y/n]"
+        } else if !app.once_mode && app.pending_confirm.is_some() {
+            "Confirm action? [y/n]"
+        } else {
+            "iris top: terminal too small"
+        };
+        let msg = Paragraph::new(text)
             .alignment(Alignment::Center)
             .wrap(Wrap { trim: true });
         frame.render_widget(msg, area);
@@ -316,6 +323,11 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, app: &TopApp) {
 
     let Some(snap) = app.snapshot.as_ref() else {
         render_connecting(frame, root[1], app, &pal);
+        if !app.once_mode
+            && let Some(ref confirm) = app.pending_confirm
+        {
+            render_confirm_modal(frame, area, confirm, app.targets.len() > 1, &pal);
+        }
         return;
     };
 
@@ -631,7 +643,7 @@ fn render_connecting(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TopApp, p
     if !app.once_mode {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Press q / Esc / Ctrl-C to exit.",
+            "Press q (confirm) or Ctrl-C to exit.",
             pal.dim_style(),
         )));
     }
@@ -2167,6 +2179,13 @@ fn render_confirm_modal(
                 None,
             )
         }
+        PendingConfirm::Quit => (
+            "Confirm Quit",
+            pal.cyan,
+            "Quit iris top?".to_owned(),
+            "Routers keep running; closes local graphs & history.".to_owned(),
+            None,
+        ),
     };
 
     let desired_h: u16 = if warning.is_some() { 8 } else { 7 };

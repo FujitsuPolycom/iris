@@ -366,8 +366,26 @@ fn interactive_hotkeys_and_windows_release_filter() {
     assert!(app.pending_confirm.is_none());
     assert_eq!(app.history.len(), 1);
 
-    assert!(app.handle_key(key_press(KeyCode::Char('q'))));
-    assert!(app.handle_key(key_press(KeyCode::Esc)));
+    // `Esc` when idle does NOT quit; `q` opens quit confirmation modal; `n`/`Esc` cancels;
+    // `y` or `Enter` confirms quit; `Ctrl+C` exits immediately without confirmation.
+    assert!(!app.handle_key(key_press(KeyCode::Esc)));
+    assert!(app.pending_confirm.is_none());
+
+    assert!(!app.handle_key(key_press(KeyCode::Char('q'))));
+    assert_eq!(app.pending_confirm, Some(iris::tui::PendingConfirm::Quit));
+    let quit_modal = render_once_frame(&app, 120, 32);
+    assert!(quit_modal.contains("Confirm Quit"));
+    assert!(quit_modal.contains("Quit iris top?"));
+    assert!(!app.handle_key(key_press(KeyCode::Char('q')))); // stray q ignored while confirming
+    assert!(!app.handle_key(key_press(KeyCode::Esc))); // Esc cancels modal
+    assert!(app.pending_confirm.is_none());
+
+    assert!(!app.handle_key(key_press(KeyCode::Char('q'))));
+    assert!(app.handle_key(key_press(KeyCode::Char('y'))));
+
+    assert!(!app.handle_key(key_press(KeyCode::Char('Q'))));
+    assert!(app.handle_key(key_press(KeyCode::Enter)));
+
     let ctrl_c = KeyEvent {
         code: KeyCode::Char('c'),
         modifiers: KeyModifiers::CONTROL,
@@ -637,13 +655,17 @@ fn v04_target_specs_latency_formatting_draining_ttft_and_multi_url_tabs() {
     assert!(narrow.contains("42.5ms"), "missing TTFT p50 at 80x24");
     assert!(narrow.contains("180ms"), "missing TTFT p95 at 80x24");
 
-    // In --once mode, a disconnected cluster frame omits interactive quit prose.
+    // In --once mode, a disconnected cluster frame omits interactive quit prose, whereas
+    // interactive mode displays the updated quit hint.
     let mut once_err = TopApp::new("http://192.0.2.99:8055".to_owned(), 250, true);
-    once_err.once_mode = true;
     once_err.apply_error("connection refused".to_owned());
+    let interactive_err_frame = render_once_frame(&once_err, 100, 24);
+    assert!(interactive_err_frame.contains("Press q (confirm) or Ctrl-C to exit."));
+    once_err.once_mode = true;
     let err_frame = render_once_frame(&once_err, 100, 24);
     assert!(err_frame.contains("connection refused"));
-    assert!(!err_frame.contains("Press q / Esc / Ctrl-C"));
+    assert!(!err_frame.contains("Press q"));
+    assert!(!err_frame.contains("Ctrl-C"));
 
     // v0.5.0 `/status` JSON renders live reuse tok/s and KV eviction alarm cleanly.
     let v05 = r#"{
@@ -1432,10 +1454,42 @@ fn activity_graphs_toggle_120s_window_prefs_and_braille_rendering() {
 fn confirm_modal_last_active_warning_stale_cancel_ctrl_c_and_wide_mix_no_clip() {
     use iris::tui::{NoticeKind, PendingConfirm};
 
-    // 1. Connecting state ignores `r` (never opens an invisible modal before first snapshot).
+    // 1. Connecting state ignores `r`, while `q` opens a visible Quit confirmation modal
+    //    (rendered above the connecting view, at 20x8, and even <20x8; suppressed in `--once`;
+    //    survives connecting -> connected snapshot; `Esc`/`n` cancels; `y`/`Enter`/`Ctrl+C` exits).
     let mut connecting = TopApp::new("http://192.0.2.10:8055".to_owned(), 250, true);
     assert!(!connecting.handle_key(key_press(KeyCode::Char('r'))));
     assert!(connecting.pending_confirm.is_none());
+    assert!(!connecting.handle_key(key_press(KeyCode::Esc)));
+    assert!(!connecting.handle_key(key_press(KeyCode::Char('q'))));
+    assert_eq!(connecting.pending_confirm, Some(PendingConfirm::Quit));
+    let conn_quit_frame = render_once_frame(&connecting, 80, 24);
+    assert!(conn_quit_frame.contains("Confirm Quit"));
+    let tiny_quit_frame = render_once_frame(&connecting, 20, 8);
+    assert!(tiny_quit_frame.contains("Confirm Quit"));
+    assert!(tiny_quit_frame.contains("Quit iris top?"));
+    assert!(tiny_quit_frame.contains("OK") && tiny_quit_frame.contains("No"));
+    let micro_quit_frame = render_once_frame(&connecting, 24, 5);
+    assert!(micro_quit_frame.contains("Quit iris top? [y/n]"));
+    connecting.once_mode = true;
+    let conn_once_frame = render_once_frame(&connecting, 80, 24);
+    assert!(!conn_once_frame.contains("Confirm Quit"));
+    connecting.once_mode = false;
+    // Ctrl+C still exits immediately while Quit confirm modal is open on connecting screen.
+    let ctrl_c_conn = KeyEvent {
+        code: KeyCode::Char('c'),
+        modifiers: KeyModifiers::CONTROL,
+        kind: KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    };
+    assert!(connecting.handle_key(ctrl_c_conn));
+    // Incoming snapshot (connecting -> connected) must NOT cancel PendingConfirm::Quit.
+    connecting.apply_snapshot(sample_idle_4_backend_snapshot());
+    assert_eq!(connecting.pending_confirm, Some(PendingConfirm::Quit));
+    assert!(!connecting.handle_key(key_press(KeyCode::Char('n'))));
+    assert!(connecting.pending_confirm.is_none());
+    assert!(!connecting.handle_key(key_press(KeyCode::Char('q'))));
+    assert!(connecting.handle_key(key_press(KeyCode::Enter)));
 
     // 2. Last-active drain warning renders cleanly at both 120x32 and 80x24, Ctrl+C still exits,
     // and an external snapshot changing backend state auto-cancels stale confirmation.
