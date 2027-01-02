@@ -676,8 +676,151 @@ fn render_kpi_cards(
     let slot_color = load_color(slot_ratio, pal);
     let bar_w = cols[0].width.saturating_sub(10).clamp(6, 20) as usize;
     let draining = snap.effective_draining_backends();
-    let narrow_fleet = cols[0].width < 28;
-    let fleet_line3 = if narrow_fleet && draining > 0 {
+    let q_depth = snap.backfill_queue.depth;
+    let q_color =
+        if snap.backfill_queue.max_depth > 0 && q_depth * 2 >= snap.backfill_queue.max_depth {
+            pal.amber
+        } else {
+            pal.cyan
+        };
+    let card_w = cols[0].width;
+    let narrow_fleet = card_w < 28;
+    let fleet_line3 = if q_depth > 0 {
+        if card_w < 28 {
+            let mut spans = vec![
+                Span::styled("inf ", pal.dim_style()),
+                Span::styled(
+                    snap.total_inflight_requests.to_string(),
+                    pal.bold(if snap.total_inflight_requests > 0 {
+                        pal.cyan
+                    } else {
+                        pal.dim
+                    }),
+                ),
+            ];
+            if draining == 0 {
+                spans.push(Span::styled("·p ", pal.dim_style()));
+                spans.push(Span::styled(
+                    snap.total_pending().to_string(),
+                    pal.bold(if snap.total_pending() > 0 {
+                        pal.amber
+                    } else {
+                        pal.dim
+                    }),
+                ));
+            }
+            spans.push(Span::styled("·q ", pal.dim_style()));
+            spans.push(Span::styled(q_depth.to_string(), pal.bold(q_color)));
+            if draining > 0 {
+                spans.push(Span::styled("·d ", pal.dim_style()));
+                spans.push(Span::styled(draining.to_string(), pal.bold(pal.amber)));
+            }
+            spans
+        } else if card_w < 34 {
+            if draining > 0 {
+                vec![
+                    Span::styled("inf ", pal.dim_style()),
+                    Span::styled(
+                        snap.total_inflight_requests.to_string(),
+                        pal.bold(if snap.total_inflight_requests > 0 {
+                            pal.cyan
+                        } else {
+                            pal.dim
+                        }),
+                    ),
+                    Span::styled("·p ", pal.dim_style()),
+                    Span::styled(
+                        snap.total_pending().to_string(),
+                        pal.bold(if snap.total_pending() > 0 {
+                            pal.amber
+                        } else {
+                            pal.dim
+                        }),
+                    ),
+                    Span::styled("·q ", pal.dim_style()),
+                    Span::styled(q_depth.to_string(), pal.bold(q_color)),
+                    Span::styled("·d ", pal.dim_style()),
+                    Span::styled(draining.to_string(), pal.bold(pal.amber)),
+                ]
+            } else {
+                vec![
+                    Span::styled("inf ", pal.dim_style()),
+                    Span::styled(
+                        snap.total_inflight_requests.to_string(),
+                        pal.bold(if snap.total_inflight_requests > 0 {
+                            pal.cyan
+                        } else {
+                            pal.dim
+                        }),
+                    ),
+                    Span::styled(" · p ", pal.dim_style()),
+                    Span::styled(
+                        snap.total_pending().to_string(),
+                        pal.bold(if snap.total_pending() > 0 {
+                            pal.amber
+                        } else {
+                            pal.dim
+                        }),
+                    ),
+                    Span::styled(" · q ", pal.dim_style()),
+                    Span::styled(q_depth.to_string(), pal.bold(q_color)),
+                ]
+            }
+        } else if draining > 0 && card_w < 42 {
+            vec![
+                Span::styled("inf ", pal.dim_style()),
+                Span::styled(
+                    snap.total_inflight_requests.to_string(),
+                    pal.bold(if snap.total_inflight_requests > 0 {
+                        pal.cyan
+                    } else {
+                        pal.dim
+                    }),
+                ),
+                Span::styled(" · p ", pal.dim_style()),
+                Span::styled(
+                    snap.total_pending().to_string(),
+                    pal.bold(if snap.total_pending() > 0 {
+                        pal.amber
+                    } else {
+                        pal.dim
+                    }),
+                ),
+                Span::styled(" · q ", pal.dim_style()),
+                Span::styled(q_depth.to_string(), pal.bold(q_color)),
+                Span::styled(" · drn ", pal.dim_style()),
+                Span::styled(draining.to_string(), pal.bold(pal.amber)),
+            ]
+        } else {
+            let mut spans = vec![
+                Span::styled("inflight ", pal.dim_style()),
+                Span::styled(
+                    snap.total_inflight_requests.to_string(),
+                    pal.bold(if snap.total_inflight_requests > 0 {
+                        pal.cyan
+                    } else {
+                        pal.dim
+                    }),
+                ),
+                Span::styled(" · pend ", pal.dim_style()),
+                Span::styled(
+                    snap.total_pending().to_string(),
+                    pal.bold(if snap.total_pending() > 0 {
+                        pal.amber
+                    } else {
+                        pal.dim
+                    }),
+                ),
+                Span::styled(" · q ", pal.dim_style()),
+                Span::styled(q_depth.to_string(), pal.bold(q_color)),
+            ];
+            if draining > 0 {
+                spans.push(Span::styled(" · drn ", pal.dim_style()));
+                spans.push(Span::styled(draining.to_string(), pal.bold(pal.amber)));
+            }
+            spans
+        }
+    } else if narrow_fleet && draining > 0 {
         vec![
             Span::styled("inf ", pal.dim_style()),
             Span::styled(
@@ -1319,6 +1462,15 @@ fn format_alarm_cell(b: &BackendStatus, wide: bool, pal: &Palette) -> Cell<'stat
                 format!("✓ A:{}", b.active_adapters_count),
                 pal.fg(pal.violet),
             ));
+        }
+        if wide && (b.reserve > 0 || b.soft_cap > 0) {
+            return match (b.reserve, b.soft_cap) {
+                (r, c) if r > 0 && c > 0 => {
+                    Cell::from(Span::styled(format!("✓ rsv:{r} cap:{c}"), pal.fg(pal.cyan)))
+                }
+                (r, _) if r > 0 => Cell::from(Span::styled(format!("✓ rsv:{r}"), pal.fg(pal.cyan))),
+                (_, c) => Cell::from(Span::styled(format!("✓ cap:{c}"), pal.dim_style())),
+            };
         }
         return Cell::from(Span::styled(
             if wide { "✓ ok" } else { "✓" },

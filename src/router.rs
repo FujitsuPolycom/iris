@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 use crate::adapters::{
     AdapterRequestInfo, CanonicalCohort, extract_adapter_request_info_from_value,
@@ -68,13 +69,131 @@ impl RouteReason {
     }
 }
 
-/// Parsed backend specification (`http://host:port` or `name=http://host:port[,weight=W][,draining=true]`).
+/// Default maximum queued requests held in the priority backfill queue (`0` = disabled).
+pub const DEFAULT_MAX_QUEUE_DEPTH: usize = 0;
+/// Default maximum wait duration inside the priority backfill queue before returning HTTP 503.
+pub const DEFAULT_QUEUE_TIMEOUT_MS: u64 = 60_000;
+/// Default wait duration before a queued request may burst above a slow backend's `soft_cap`
+/// into remaining physical slots (`0` = never burst above `soft_cap`).
+pub const DEFAULT_SOFT_CAP_WAIT_MS: u64 = 15_000;
+/// Maximum queued wakeup credits buffered across concurrent slot releases.
+const MAX_PENDING_WAKEUPS: usize = 1024;
+
+/// Compute the anti-starvation promotion delay (`Low` -> `Normal`) from `queue_timeout_ms`
+/// so `Low` waiters always get promoted well before timing out (`half of timeout`, clamped to `1..=30s`).
+#[inline]
+fn low_aging_threshold(queue_timeout_ms: u64) -> Duration {
+    Duration::from_millis((queue_timeout_ms / 2).clamp(1_000, 30_000))
+}
+
+/// Request priority tier resolved from `x-iris-priority` header > alias default > `Normal`.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum RequestPriority {
+    Low = 0,
+    #[default]
+    Normal = 1,
+    High = 2,
+}
+
+impl RequestPriority {
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "high" => Some(Self::High),
+            "normal" => Some(Self::Normal),
+            "low" => Some(Self::Low),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Normal => "normal",
+            Self::Low => "low",
+        }
+    }
+}
+
+/// Capacity enforcement mode for [`Router::acquire_with_priority`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcquireMode {
+    /// Immediate scheduling (used when `max_queue_depth == 0` or during failover retries):
+    /// applies strong penalties for saturation (`+100k`), slush reserve (`+50k`), and
+    /// slow-tier `soft_cap` (`+25k`), but still admits if all backends are constrained.
+    Immediate,
+    /// Strict capacity admission (used when `max_queue_depth > 0`): refuses to steal
+    /// reserved fast-tier slots or exceed slow-tier `soft_cap` (unless `allow_soft_cap_burst`
+    /// is true or priority is `High`), returning [`AcquireOutcome::ShouldQueue`] instead.
+    StrictCapacity { allow_soft_cap_burst: bool },
+}
+
+/// Outcome of a single non-blocking admission attempt.
+pub enum AcquireOutcome {
+    Admitted(RequestLease),
+    ShouldQueue,
+    NoHealthyBackends,
+}
+
+/// Error returned by [`Router::acquire_or_queue`] and [`Router::acquire_for_adapters_or_queue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueError {
+    /// Backfill queue is at `max_queue_depth` (HTTP `429 Too Many Requests`).
+    QueueFull,
+    /// Request waited `queue_timeout_ms` without an admissible slot (HTTP `503`).
+    TimedOut,
+    /// No healthy/model-capable backend exists (HTTP `503`).
+    NoHealthyBackends,
+    /// Router entered graceful shutdown while request was waiting (HTTP `503`).
+    ShuttingDown,
+}
+
+/// Live observability snapshot for the Iris priority backfill queue (`GET /status`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackfillQueueStatus {
+    pub enabled: bool,
+    pub max_depth: usize,
+    pub queue_timeout_ms: u64,
+    pub soft_cap_wait_ms: u64,
+    pub depth: usize,
+    pub depth_high: usize,
+    pub depth_normal: usize,
+    pub depth_low: usize,
+    pub enqueued_total: u64,
+    pub admitted_total: u64,
+    pub backfilled_fast_total: u64,
+    pub burst_soft_cap_total: u64,
+    pub rejected_full_total: u64,
+    pub timed_out_total: u64,
+    pub cancelled_total: u64,
+    pub aborted_total: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AdmittedMeta {
+    is_fast_backfill: bool,
+    is_soft_cap_burst: bool,
+}
+
+enum AcquireOutcomeInternal {
+    Admitted(RequestLease, AdmittedMeta),
+    ShouldQueue,
+    NoHealthyBackends,
+}
+
+/// Parsed backend specification (`http://host:port` or
+/// `name=http://host:port[,weight=W][,draining=true][,reserve=N][,soft_cap=N]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackendSpec {
     pub id: String,
     pub url: String,
     pub weight: f64,
     pub draining: bool,
+    pub reserve: usize,
+    pub soft_cap: usize,
 }
 
 /// Validate a backend identifier (non-empty and safe in admin URL paths & Prometheus labels).
@@ -152,6 +271,8 @@ pub fn parse_backend_spec(raw: &str, index: usize) -> Result<BackendSpec, String
 
     let mut weight = 1.0f64;
     let mut draining = false;
+    let mut reserve = 0usize;
+    let mut soft_cap = 0usize;
     if let Some(attrs) = attrs_opt {
         if attrs.trim().is_empty() {
             return Err(format!("empty backend attributes after ',' in '{raw}'"));
@@ -199,6 +320,16 @@ pub fn parse_backend_spec(raw: &str, index: usize) -> Result<BackendSpec, String
                         }
                     };
                 }
+                "reserve" | "res" => {
+                    reserve = v.parse::<usize>().map_err(|_| {
+                        format!("invalid reserve '{v}' in '{raw}': expected non-negative integer")
+                    })?;
+                }
+                "soft_cap" | "soft-cap" | "cap" => {
+                    soft_cap = v.parse::<usize>().map_err(|_| {
+                        format!("invalid soft_cap '{v}' in '{raw}': expected non-negative integer")
+                    })?;
+                }
                 _ => {
                     return Err(format!("unknown backend attribute '{k}' in '{raw}'"));
                 }
@@ -211,17 +342,21 @@ pub fn parse_backend_spec(raw: &str, index: usize) -> Result<BackendSpec, String
         url,
         weight,
         draining,
+        reserve,
+        soft_cap,
     })
 }
 
-/// Configured short model alias mapping to one or more target model names (or wildcard `*`)
-/// and optional default `core_parameters`.
+/// Configured short model alias mapping to one or more target model names (or wildcard `*`),
+/// optional default `core_parameters`, and optional default [`RequestPriority`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ModelAlias {
     pub alias: String,
     pub target_model: String,
     pub target_models: Vec<String>,
     pub core_parameters: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_priority: Option<RequestPriority>,
 }
 
 impl ModelAlias {
@@ -295,6 +430,7 @@ pub fn parse_model_alias(raw: &str) -> Result<ModelAlias, String> {
     }
 
     let rest = rest_raw.trim();
+    let mut default_priority: Option<RequestPriority> = None;
     let (targets_raw, core_parameters) = if let Some((target_raw, query_raw)) = rest.split_once('?')
     {
         let target = target_raw.trim();
@@ -324,7 +460,16 @@ pub fn parse_model_alias(raw: &str) -> Result<ModelAlias, String> {
             if v.is_empty() {
                 return Err(format!("empty core_parameters value for '{k}' in '{raw}'"));
             }
-            params.insert(k.to_owned(), parse_alias_param_value(v));
+            if k == "iris_priority" {
+                let Some(prio) = RequestPriority::parse_str(v) else {
+                    return Err(format!(
+                        "invalid iris_priority '{v}' in '{raw}': expected high, normal, or low"
+                    ));
+                };
+                default_priority = Some(prio);
+            } else {
+                params.insert(k.to_owned(), parse_alias_param_value(v));
+            }
         }
         (target, params)
     } else {
@@ -357,6 +502,7 @@ pub fn parse_model_alias(raw: &str) -> Result<ModelAlias, String> {
         target_model,
         target_models,
         core_parameters,
+        default_priority,
     })
 }
 
@@ -408,6 +554,7 @@ pub(crate) enum ProxyBodyPrep<'a> {
     SingleTarget {
         body: Bytes,
         analysis: Option<PrefixAnalysis>,
+        default_priority: Option<RequestPriority>,
     },
     /// Multi-target/wildcard alias matched: mutate `deferred_json` in place per attempt.
     MultiTarget {
@@ -504,6 +651,7 @@ pub(crate) fn prepare_proxy_request<'a>(
             Ok(serialized) => ProxyBodyPrep::SingleTarget {
                 body: Bytes::from(serialized),
                 analysis,
+                default_priority: alias.default_priority,
             },
             Err(_) => ProxyBodyPrep::Passthrough { analysis },
         }
@@ -564,6 +712,7 @@ pub(crate) fn prepare_adapter_json_request<'a>(
             Ok(serialized) => ProxyBodyPrep::SingleTarget {
                 body: Bytes::from(serialized),
                 analysis: None,
+                default_priority: alias.default_priority,
             },
             Err(_) => ProxyBodyPrep::Passthrough { analysis: None },
         };
@@ -674,6 +823,9 @@ pub struct RouterConfig {
     pub prefix_lru_entries: usize,
     pub unhealthy_threshold: u32,
     pub max_prefix_imbalance: Option<u64>,
+    pub max_queue_depth: usize,
+    pub queue_timeout_ms: u64,
+    pub soft_cap_wait_ms: u64,
     pub aliases: Vec<ModelAlias>,
 }
 
@@ -695,6 +847,9 @@ impl Default for RouterConfig {
             prefix_lru_entries: crate::prefix::DEFAULT_PREFIX_LRU_ENTRIES,
             unhealthy_threshold: 3,
             max_prefix_imbalance: None,
+            max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            queue_timeout_ms: DEFAULT_QUEUE_TIMEOUT_MS,
+            soft_cap_wait_ms: DEFAULT_SOFT_CAP_WAIT_MS,
             aliases: Vec::new(),
         }
     }
@@ -707,6 +862,8 @@ pub struct BackendNode {
     pub url: String,
     weight_bits: AtomicU64,
     draining: AtomicBool,
+    reserve: AtomicUsize,
+    soft_cap: AtomicUsize,
     pub telemetry: AtomicTelemetry,
     pub inflight_requests: AtomicUsize,
     pub inflight_prefill_tokens: AtomicU64,
@@ -735,6 +892,8 @@ impl BackendNode {
             url: spec.url,
             weight_bits: AtomicU64::new(spec.weight.to_bits()),
             draining: AtomicBool::new(spec.draining),
+            reserve: AtomicUsize::new(spec.reserve),
+            soft_cap: AtomicUsize::new(spec.soft_cap),
             telemetry: AtomicTelemetry::new(),
             inflight_requests: AtomicUsize::new(0),
             inflight_prefill_tokens: AtomicU64::new(0),
@@ -844,6 +1003,24 @@ impl BackendNode {
 
     pub fn set_draining(&self, draining: bool) -> bool {
         self.draining.swap(draining, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub fn reserve(&self) -> usize {
+        self.reserve.load(Ordering::Acquire)
+    }
+
+    pub fn set_reserve(&self, reserve: usize) {
+        self.reserve.store(reserve, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn soft_cap(&self) -> usize {
+        self.soft_cap.load(Ordering::Acquire)
+    }
+
+    pub fn set_soft_cap(&self, soft_cap: usize) {
+        self.soft_cap.store(soft_cap, Ordering::Release);
     }
 
     pub fn inflight_requests(&self) -> usize {
@@ -1034,10 +1211,13 @@ pub struct BackendReloadSpec {
     pub url: String,
     pub weight: f64,
     pub draining: Option<bool>,
+    pub reserve: Option<usize>,
+    pub soft_cap: Option<usize>,
 }
 
 /// Atomic Tier-1 live-reload update for [`Router`] (weights, aliases, policy, thresholds,
-/// optional explicit drain flags; preserves backend topology and warm prefix LRU).
+/// queue settings, slush reserve / soft_cap, and optional explicit drain flags; preserves
+/// backend topology and warm prefix LRU).
 #[derive(Debug, Clone)]
 pub struct RouterReload {
     pub policy: RoutingPolicy,
@@ -1045,6 +1225,9 @@ pub struct RouterReload {
     pub prefill_busy_threshold: u64,
     pub max_prefix_imbalance: Option<u64>,
     pub unhealthy_threshold: u32,
+    pub max_queue_depth: usize,
+    pub queue_timeout_ms: u64,
+    pub soft_cap_wait_ms: u64,
     pub aliases: Vec<ModelAlias>,
     pub backends: Vec<BackendReloadSpec>,
 }
@@ -1057,8 +1240,253 @@ pub struct ReloadSummary {
     pub shared_selene: bool,
     pub max_prefix_imbalance: u64,
     pub prefill_busy_threshold: u64,
+    pub max_queue_depth: usize,
+    pub queue_timeout_ms: u64,
+    pub soft_cap_wait_ms: u64,
     pub aliases_count: usize,
     pub backends_updated: usize,
+}
+
+struct QueueWaiter {
+    id: u64,
+    priority: RequestPriority,
+    backend_mask: u64,
+    promote_at: Instant,
+    last_tried_gen: u64,
+    in_flight_wake: bool,
+    notify: Arc<Notify>,
+}
+
+impl QueueWaiter {
+    fn effective_priority(&self, now: Instant) -> RequestPriority {
+        if self.priority == RequestPriority::Low && now >= self.promote_at {
+            RequestPriority::Normal
+        } else {
+            self.priority
+        }
+    }
+}
+
+struct BackfillQueueState {
+    next_id: u64,
+    generation: u64,
+    pending_wakeups: usize,
+    shutting_down: bool,
+    waiters: Vec<QueueWaiter>,
+}
+
+struct BackfillQueue {
+    max_depth_live: AtomicUsize,
+    shutting_down: AtomicBool,
+    state: Mutex<BackfillQueueState>,
+    depth_high: AtomicUsize,
+    depth_normal: AtomicUsize,
+    depth_low: AtomicUsize,
+    enqueued_total: AtomicU64,
+    admitted_total: AtomicU64,
+    backfilled_fast_total: AtomicU64,
+    burst_soft_cap_total: AtomicU64,
+    rejected_full_total: AtomicU64,
+    timed_out_total: AtomicU64,
+    cancelled_total: AtomicU64,
+    aborted_total: AtomicU64,
+}
+
+impl BackfillQueue {
+    fn new(max_depth: usize) -> Self {
+        Self {
+            max_depth_live: AtomicUsize::new(max_depth),
+            shutting_down: AtomicBool::new(false),
+            state: Mutex::new(BackfillQueueState {
+                next_id: 1,
+                generation: 1,
+                pending_wakeups: 0,
+                shutting_down: false,
+                waiters: Vec::new(),
+            }),
+            depth_high: AtomicUsize::new(0),
+            depth_normal: AtomicUsize::new(0),
+            depth_low: AtomicUsize::new(0),
+            enqueued_total: AtomicU64::new(0),
+            admitted_total: AtomicU64::new(0),
+            backfilled_fast_total: AtomicU64::new(0),
+            burst_soft_cap_total: AtomicU64::new(0),
+            rejected_full_total: AtomicU64::new(0),
+            timed_out_total: AtomicU64::new(0),
+            cancelled_total: AtomicU64::new(0),
+            aborted_total: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn set_max_depth(&self, max_depth: usize) {
+        self.max_depth_live.store(max_depth, Ordering::Release);
+    }
+
+    #[inline]
+    fn depth_total(&self) -> usize {
+        self.depth_high.load(Ordering::Acquire)
+            + self.depth_normal.load(Ordering::Acquire)
+            + self.depth_low.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn inc_depth(&self, priority: RequestPriority) {
+        match priority {
+            RequestPriority::High => self.depth_high.fetch_add(1, Ordering::AcqRel),
+            RequestPriority::Normal => self.depth_normal.fetch_add(1, Ordering::AcqRel),
+            RequestPriority::Low => self.depth_low.fetch_add(1, Ordering::AcqRel),
+        };
+    }
+
+    #[inline]
+    fn dec_depth(&self, priority: RequestPriority) {
+        let counter = match priority {
+            RequestPriority::High => &self.depth_high,
+            RequestPriority::Normal => &self.depth_normal,
+            RequestPriority::Low => &self.depth_low,
+        };
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(1);
+            match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn blocked_mask_locked(
+        state: &BackfillQueueState,
+        priority: RequestPriority,
+        now: Instant,
+    ) -> u64 {
+        state.waiters.iter().fold(0u64, |mask, w| {
+            if w.effective_priority(now) >= priority {
+                mask | w.backend_mask
+            } else {
+                mask
+            }
+        })
+    }
+
+    /// Wake at most ONE highest-priority untried waiter at a time (`in_flight == 0`) so
+    /// concurrent slot releases and bulk wakeups (`reload` / `undrain`) strictly preserve
+    /// `High > Normal > Low` + FIFO order without Tokio scheduling races.
+    fn wake_next_untried_locked(state: &mut BackfillQueueState, now: Instant) {
+        let in_flight = state.waiters.iter().filter(|w| w.in_flight_wake).count();
+        if in_flight > 0 {
+            return;
+        }
+        if state.pending_wakeups == 0 {
+            return;
+        }
+        let next_pos = state
+            .waiters
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.in_flight_wake && w.last_tried_gen < state.generation)
+            .max_by(|(_, a), (_, b)| {
+                a.effective_priority(now)
+                    .cmp(&b.effective_priority(now))
+                    .then_with(|| b.id.cmp(&a.id))
+            })
+            .map(|(i, _)| i);
+        if let Some(pos) = next_pos {
+            state.waiters[pos].in_flight_wake = true;
+            state.waiters[pos].notify.notify_one();
+        } else {
+            state.pending_wakeups = 0;
+        }
+    }
+
+    fn notify_slots_available(&self, slots: usize) {
+        if slots == 0 {
+            return;
+        }
+        if self.max_depth_live.load(Ordering::Acquire) == 0 && self.depth_total() == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1).max(1);
+        if state.waiters.is_empty() {
+            state.pending_wakeups = 0;
+            return;
+        }
+        state.pending_wakeups = state
+            .pending_wakeups
+            .saturating_add(slots)
+            .min(MAX_PENDING_WAKEUPS);
+        Self::wake_next_untried_locked(&mut state, Instant::now());
+    }
+
+    #[inline]
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    fn begin_shutdown(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutting_down = true;
+        self.shutting_down.store(true, Ordering::Release);
+        for w in &state.waiters {
+            w.notify.notify_one();
+        }
+    }
+
+    fn status(&self, cfg: &RouterConfig) -> BackfillQueueStatus {
+        let dh = self.depth_high.load(Ordering::Acquire);
+        let dn = self.depth_normal.load(Ordering::Acquire);
+        let dl = self.depth_low.load(Ordering::Acquire);
+        BackfillQueueStatus {
+            enabled: cfg.max_queue_depth > 0,
+            max_depth: cfg.max_queue_depth,
+            queue_timeout_ms: cfg.queue_timeout_ms,
+            soft_cap_wait_ms: cfg.soft_cap_wait_ms,
+            depth: dh + dn + dl,
+            depth_high: dh,
+            depth_normal: dn,
+            depth_low: dl,
+            enqueued_total: self.enqueued_total.load(Ordering::Relaxed),
+            admitted_total: self.admitted_total.load(Ordering::Relaxed),
+            backfilled_fast_total: self.backfilled_fast_total.load(Ordering::Relaxed),
+            burst_soft_cap_total: self.burst_soft_cap_total.load(Ordering::Relaxed),
+            rejected_full_total: self.rejected_full_total.load(Ordering::Relaxed),
+            timed_out_total: self.timed_out_total.load(Ordering::Relaxed),
+            cancelled_total: self.cancelled_total.load(Ordering::Relaxed),
+            aborted_total: self.aborted_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct QueueWaiterGuard<'a> {
+    queue: &'a BackfillQueue,
+    id: u64,
+    priority: RequestPriority,
+    active: bool,
+}
+
+impl QueueWaiterGuard<'_> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for QueueWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = state.waiters.iter().position(|w| w.id == self.id) {
+            let removed = state.waiters.remove(pos);
+            self.queue.dec_depth(self.priority);
+            self.queue.cancelled_total.fetch_add(1, Ordering::Relaxed);
+            if removed.in_flight_wake || removed.last_tried_gen < state.generation {
+                BackfillQueue::wake_next_untried_locked(&mut state, Instant::now());
+            }
+        }
+    }
 }
 
 fn validate_aliases(aliases: &[ModelAlias]) -> Result<(), String> {
@@ -1096,6 +1524,10 @@ pub struct Router {
     unhealthy_threshold_live: Arc<AtomicU32>,
     rr_cursor: AtomicUsize,
     ttft: TtftHistogram,
+    priority_high_total: AtomicU64,
+    priority_normal_total: AtomicU64,
+    priority_low_total: AtomicU64,
+    queue: BackfillQueue,
     started_at: Instant,
 }
 
@@ -1106,6 +1538,9 @@ impl Router {
         }
         if specs.len() > MAX_BACKENDS {
             return Err(format!("at most {MAX_BACKENDS} backends are supported"));
+        }
+        if config.queue_timeout_ms == 0 {
+            return Err("queue_timeout_ms must be > 0".to_owned());
         }
         let mut seen = HashSet::with_capacity(specs.len());
         let mut backends = Vec::with_capacity(specs.len());
@@ -1130,6 +1565,7 @@ impl Router {
         let response_pins = ResponsePinIndex::new(DEFAULT_RESPONSE_PIN_LRU_ENTRIES);
         let continuation_pins = ResponsePinIndex::new(DEFAULT_CONTINUATION_PIN_LRU_ENTRIES);
         let unhealthy_threshold_live = Arc::new(AtomicU32::new(config.unhealthy_threshold.max(1)));
+        let max_queue_depth = config.max_queue_depth;
         Ok(Arc::new(Self {
             backends,
             prefix_index,
@@ -1139,8 +1575,49 @@ impl Router {
             unhealthy_threshold_live,
             rr_cursor: AtomicUsize::new(0),
             ttft: TtftHistogram::default(),
+            priority_high_total: AtomicU64::new(0),
+            priority_normal_total: AtomicU64::new(0),
+            priority_low_total: AtomicU64::new(0),
+            queue: BackfillQueue::new(max_queue_depth),
             started_at: Instant::now(),
         }))
+    }
+
+    fn record_priority(&self, priority: RequestPriority) {
+        match priority {
+            RequestPriority::High => self.priority_high_total.fetch_add(1, Ordering::Relaxed),
+            RequestPriority::Normal => self.priority_normal_total.fetch_add(1, Ordering::Relaxed),
+            RequestPriority::Low => self.priority_low_total.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    /// Current number of requests waiting in the priority backfill queue.
+    #[inline]
+    pub fn backfill_queue_depth(&self) -> usize {
+        self.queue.depth_total()
+    }
+
+    /// Snapshot of priority backfill queue configuration, live depth, and cumulative counters.
+    pub fn backfill_queue_status(&self) -> BackfillQueueStatus {
+        let cfg = self.config();
+        self.queue.status(&cfg)
+    }
+
+    /// Wake the highest-priority eligible queued waiter when a single backend slot opens.
+    #[inline]
+    pub fn notify_slot_available(&self) {
+        self.queue.notify_slots_available(1);
+    }
+
+    /// Wake up to `slots` highest-priority queued waiters (e.g., on undrain, reload, or health recovery).
+    #[inline]
+    pub fn notify_slots_available(&self, slots: usize) {
+        self.queue.notify_slots_available(slots);
+    }
+
+    /// Wake every queued waiter immediately with [`QueueError::ShuttingDown`] during graceful shutdown.
+    pub fn begin_shutdown(&self) {
+        self.queue.begin_shutdown();
     }
 
     pub fn backends(&self) -> &[Arc<BackendNode>] {
@@ -1253,6 +1730,9 @@ impl Router {
             self.continuation_pins.clear_backend(backend.index);
             backend.prefix_clears_total.fetch_add(1, Ordering::Relaxed);
         }
+        if !draining {
+            self.notify_slots_available(usize::MAX);
+        }
         Ok(BackendDrainStatus {
             id: backend.id.clone(),
             draining: backend.is_draining(),
@@ -1276,6 +1756,8 @@ impl Router {
                     "id": b.id,
                     "url": b.url,
                     "weight": b.weight(),
+                    "reserve": b.reserve(),
+                    "soft_cap": b.soft_cap(),
                     "health": b.telemetry.health(),
                     "draining": b.is_draining(),
                     "inflight_requests": b.inflight_requests(),
@@ -1292,9 +1774,13 @@ impl Router {
     }
 
     /// Atomically validate and apply a Tier-1 live config reload (weights, aliases, policy,
-    /// Soft-PD thresholds, and optional explicit drain flags) without losing warm prefix LRU.
+    /// Soft-PD thresholds, slush reserve / soft_cap, queue limits, and optional explicit drain
+    /// flags) without losing warm prefix LRU.
     pub fn reload(&self, update: RouterReload) -> Result<ReloadSummary, String> {
         validate_aliases(&update.aliases)?;
+        if update.queue_timeout_ms == 0 {
+            return Err("queue_timeout_ms must be > 0".to_owned());
+        }
 
         if update.backends.len() != self.backends.len() {
             return Err(format!(
@@ -1304,9 +1790,16 @@ impl Router {
             ));
         }
 
+        struct ReloadBackendUpdate {
+            idx: usize,
+            weight: f64,
+            draining: Option<bool>,
+            reserve: Option<usize>,
+            soft_cap: Option<usize>,
+        }
+
         let mut seen = HashSet::with_capacity(update.backends.len());
-        let mut updates: Vec<(usize, f64, Option<bool>)> =
-            Vec::with_capacity(update.backends.len());
+        let mut updates: Vec<ReloadBackendUpdate> = Vec::with_capacity(update.backends.len());
         for spec in &update.backends {
             if !seen.insert(spec.id.as_str()) {
                 return Err(format!(
@@ -1333,7 +1826,13 @@ impl Router {
                     spec.id, existing.url, norm_url
                 ));
             }
-            updates.push((existing.index, spec.weight, spec.draining));
+            updates.push(ReloadBackendUpdate {
+                idx: existing.index,
+                weight: spec.weight,
+                draining: spec.draining,
+                reserve: spec.reserve,
+                soft_cap: spec.soft_cap,
+            });
         }
 
         let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
@@ -1345,30 +1844,45 @@ impl Router {
             prefix_lru_entries: guard.prefix_lru_entries,
             unhealthy_threshold: eff_unhealthy,
             max_prefix_imbalance: update.max_prefix_imbalance,
+            max_queue_depth: update.max_queue_depth,
+            queue_timeout_ms: update.queue_timeout_ms,
+            soft_cap_wait_ms: update.soft_cap_wait_ms,
             aliases: update.aliases,
         };
+        let max_queue_depth = new_cfg.max_queue_depth;
         let summary = ReloadSummary {
             status: "reloaded",
             policy: new_cfg.policy,
             shared_selene: new_cfg.shared_selene,
             max_prefix_imbalance: new_cfg.effective_max_prefix_imbalance(),
             prefill_busy_threshold: new_cfg.prefill_busy_threshold,
+            max_queue_depth: new_cfg.max_queue_depth,
+            queue_timeout_ms: new_cfg.queue_timeout_ms,
+            soft_cap_wait_ms: new_cfg.soft_cap_wait_ms,
             aliases_count: new_cfg.aliases.len(),
             backends_updated: updates.len(),
         };
-        // Keep the write guard held while publishing backend weight/drain updates and
+        // Keep the write guard held while publishing backend weight/drain/slush updates and
         // live unhealthy_threshold so concurrent reloads can never interleave torn state.
         *guard = Arc::new(new_cfg);
         self.unhealthy_threshold_live
             .store(eff_unhealthy, Ordering::Release);
-        for (idx, weight, draining_opt) in updates {
-            let b = &self.backends[idx];
-            let _ = b.set_weight(weight);
-            if let Some(d) = draining_opt {
+        self.queue.set_max_depth(max_queue_depth);
+        for upd in updates {
+            let b = &self.backends[upd.idx];
+            let _ = b.set_weight(upd.weight);
+            if let Some(d) = upd.draining {
                 b.set_draining(d);
+            }
+            if let Some(r) = upd.reserve {
+                b.set_reserve(r);
+            }
+            if let Some(c) = upd.soft_cap {
+                b.set_soft_cap(c);
             }
         }
         drop(guard);
+        self.notify_slots_available(usize::MAX);
 
         Ok(summary)
     }
@@ -1380,7 +1894,233 @@ impl Router {
         analysis: Option<PrefixAnalysis>,
         exclude_mask: u64,
     ) -> Option<RequestLease> {
-        self.acquire_inner(analysis, None, false, exclude_mask)
+        match self.acquire_with_priority(
+            analysis,
+            RequestPriority::Normal,
+            AcquireMode::Immediate,
+            exclude_mask,
+        ) {
+            AcquireOutcome::Admitted(lease) => Some(lease),
+            AcquireOutcome::ShouldQueue | AcquireOutcome::NoHealthyBackends => None,
+        }
+    }
+
+    /// Select the optimal backend using explicit [`RequestPriority`] and [`AcquireMode`].
+    pub fn acquire_with_priority(
+        self: &Arc<Self>,
+        analysis: Option<PrefixAnalysis>,
+        priority: RequestPriority,
+        mode: AcquireMode,
+        exclude_mask: u64,
+    ) -> AcquireOutcome {
+        match self.acquire_inner(analysis, None, false, exclude_mask, priority, mode) {
+            AcquireOutcomeInternal::Admitted(lease, _) => AcquireOutcome::Admitted(lease),
+            AcquireOutcomeInternal::ShouldQueue => AcquireOutcome::ShouldQueue,
+            AcquireOutcomeInternal::NoHealthyBackends => AcquireOutcome::NoHealthyBackends,
+        }
+    }
+
+    /// Compute the bitmask of backends capable of serving a standard LLM/HTTP request
+    /// (respecting `previous_response_id` pins, multi-target/wildcard aliases, discovered models,
+    /// and `exclude_mask`) so the priority backfill queue prevents both alias priority inversion
+    /// and cross-model / cross-tier HOL blocking without heap allocations.
+    fn compute_request_backend_mask(
+        &self,
+        analysis: Option<&PrefixAnalysis>,
+        exclude_mask: u64,
+    ) -> u64 {
+        let cfg = self.config();
+        let num = self.backends.len();
+        let requested_model = analysis.and_then(|a| a.model.as_deref());
+        let matched_alias =
+            requested_model.and_then(|model| cfg.aliases.iter().find(|a| a.alias == model));
+        let backend_serves = |b: &BackendNode, model: &str| -> Option<bool> {
+            if let Some(alias) = matched_alias {
+                let cache = b.telemetry.models_cache();
+                if cache.model_ids.is_empty() {
+                    None
+                } else {
+                    Some(alias.matches_backend_models(&cache.model_ids))
+                }
+            } else {
+                b.telemetry.serves_model(model)
+            }
+        };
+
+        if let Some(pid) = analysis.and_then(|a| a.previous_response_id.as_deref())
+            && let Some(pinned_idx) = self.response_pins.get(pid)
+            && pinned_idx < num
+            && (exclude_mask & (1u64 << pinned_idx)) == 0
+        {
+            let b = &self.backends[pinned_idx];
+            let health = b.telemetry.health();
+            let health_ok = !b.is_draining()
+                && (health == HealthState::Healthy
+                    || (health == HealthState::Sleeping
+                        && !self.backends.iter().enumerate().any(|(i, other)| {
+                            (exclude_mask & (1u64 << i)) == 0
+                                && !other.is_draining()
+                                && other.telemetry.health() == HealthState::Healthy
+                        })));
+            if health_ok {
+                let model_ok = match requested_model {
+                    Some(model) if backend_serves(b, model) == Some(false) => !self
+                        .backends
+                        .iter()
+                        .any(|other| backend_serves(other, model) == Some(true)),
+                    _ => true,
+                };
+                if model_ok {
+                    return 1u64 << pinned_idx;
+                }
+            }
+        }
+
+        let mut all_non_excluded = 0u64;
+        for i in 0..num {
+            if (exclude_mask & (1u64 << i)) == 0 {
+                all_non_excluded |= 1u64 << i;
+            }
+        }
+        let Some(model) = requested_model else {
+            return all_non_excluded;
+        };
+        let mut capable = 0u64;
+        let mut all_know = true;
+        for (i, backend) in self.backends.iter().enumerate() {
+            if (all_non_excluded & (1u64 << i)) == 0 {
+                continue;
+            }
+            match backend_serves(backend, model) {
+                Some(true) => capable |= 1u64 << i,
+                Some(false) => {}
+                None => all_know = false,
+            }
+        }
+        if capable != 0 {
+            capable
+        } else {
+            let any_known_serves = self
+                .backends
+                .iter()
+                .any(|b| backend_serves(b, model) == Some(true));
+            if any_known_serves && all_know {
+                0
+            } else {
+                all_non_excluded
+            }
+        }
+    }
+
+    /// Compute the bitmask of backends capable of serving an adapter-capable diffusion request
+    /// (respecting model capability, discovered adapter cohorts, and `exclude_mask`).
+    fn compute_adapter_backend_mask(&self, info: &AdapterRequestInfo, exclude_mask: u64) -> u64 {
+        let cfg = self.config();
+        let num = self.backends.len();
+        let requested_model = info.model.as_deref();
+        let matched_alias = if info.is_multipart {
+            None
+        } else {
+            requested_model.and_then(|model| cfg.aliases.iter().find(|a| a.alias == model))
+        };
+        let backend_serves = |b: &BackendNode, model: &str| -> Option<bool> {
+            if let Some(alias) = matched_alias {
+                let cache = b.telemetry.models_cache();
+                if cache.model_ids.is_empty() {
+                    None
+                } else {
+                    Some(alias.matches_backend_models(&cache.model_ids))
+                }
+            } else {
+                b.telemetry.serves_model(model)
+            }
+        };
+
+        let mut mask = 0u64;
+        for i in 0..num {
+            if (exclude_mask & (1u64 << i)) == 0 {
+                mask |= 1u64 << i;
+            }
+        }
+        if let Some(model) = requested_model {
+            let mut capable = 0u64;
+            let mut all_know = true;
+            for (i, backend) in self.backends.iter().enumerate() {
+                if (mask & (1u64 << i)) == 0 {
+                    continue;
+                }
+                match backend_serves(backend, model) {
+                    Some(true) => capable |= 1u64 << i,
+                    Some(false) => {}
+                    None => all_know = false,
+                }
+            }
+            if capable != 0 {
+                mask = capable;
+            } else {
+                let any_known_serves = self
+                    .backends
+                    .iter()
+                    .any(|b| backend_serves(b, model) == Some(true));
+                if any_known_serves && all_know {
+                    return 0;
+                }
+            }
+        }
+
+        if let Ok(ref specs) = info.adapters
+            && !specs.is_empty()
+        {
+            let mut adapter_capable = 0u64;
+            let mut all_supported = true;
+            for (i, backend) in self.backends.iter().enumerate() {
+                if (mask & (1u64 << i)) == 0 {
+                    continue;
+                }
+                let cache = backend.telemetry.adapters_cache();
+                if !cache.supported {
+                    all_supported = false;
+                }
+                if cache.resolve_cohort(specs).is_some() {
+                    adapter_capable |= 1u64 << i;
+                }
+            }
+            if adapter_capable != 0 {
+                mask = adapter_capable;
+            } else {
+                let any_known_resolves = self.backends.iter().any(|b| {
+                    let c = b.telemetry.adapters_cache();
+                    c.supported && c.resolve_cohort(specs).is_some()
+                });
+                if any_known_resolves && all_supported {
+                    return 0;
+                }
+            }
+        }
+        mask
+    }
+
+    /// Acquire a backend lease with priority-aware slush protection, holding the request
+    /// in the bounded priority backfill queue when `max_queue_depth > 0` and all eligible
+    /// backends are saturated, slush-reserved, or at `soft_cap`.
+    pub async fn acquire_or_queue(
+        self: &Arc<Self>,
+        analysis: Option<PrefixAnalysis>,
+        priority: RequestPriority,
+        exclude_mask: u64,
+    ) -> Result<RequestLease, QueueError> {
+        let req_mask = self.compute_request_backend_mask(analysis.as_ref(), exclude_mask);
+        self.run_queued_acquire(priority, req_mask, exclude_mask, |mode, attempt_exclude| {
+            self.acquire_inner(
+                analysis.clone(),
+                None,
+                false,
+                attempt_exclude,
+                priority,
+                mode,
+            )
+        })
+        .await
     }
 
     /// Select the replica owning stateful `/v1/responses/{id}` (allowing live draining owners
@@ -1390,7 +2130,31 @@ impl Router {
         response_id: &str,
         exclude_mask: u64,
     ) -> Option<RequestLease> {
-        self.acquire_inner(None, Some(response_id), true, exclude_mask)
+        self.acquire_for_response_id_with_priority(
+            response_id,
+            RequestPriority::Normal,
+            exclude_mask,
+        )
+    }
+
+    /// Priority-preserving variant of [`Self::acquire_for_response_id`].
+    pub fn acquire_for_response_id_with_priority(
+        self: &Arc<Self>,
+        response_id: &str,
+        priority: RequestPriority,
+        exclude_mask: u64,
+    ) -> Option<RequestLease> {
+        match self.acquire_inner(
+            None,
+            Some(response_id),
+            true,
+            exclude_mask,
+            priority,
+            AcquireMode::Immediate,
+        ) {
+            AcquireOutcomeInternal::Admitted(lease, _) => Some(lease),
+            AcquireOutcomeInternal::ShouldQueue | AcquireOutcomeInternal::NoHealthyBackends => None,
+        }
     }
 
     /// Select the exact replica owning a `flare.continuations.v1.ContinuationService` ID.
@@ -1399,6 +2163,22 @@ impl Router {
         self: &Arc<Self>,
         continuation_id: &str,
         allow_draining_pin: bool,
+        exclude_mask: u64,
+    ) -> Option<RequestLease> {
+        self.acquire_for_continuation_id_with_priority(
+            continuation_id,
+            allow_draining_pin,
+            RequestPriority::Normal,
+            exclude_mask,
+        )
+    }
+
+    /// Priority-preserving variant of [`Self::acquire_for_continuation_id`].
+    pub fn acquire_for_continuation_id_with_priority(
+        self: &Arc<Self>,
+        continuation_id: &str,
+        allow_draining_pin: bool,
+        priority: RequestPriority,
         exclude_mask: u64,
     ) -> Option<RequestLease> {
         let num = self.backends.len();
@@ -1418,6 +2198,7 @@ impl Router {
         b.inflight_requests.fetch_add(1, Ordering::AcqRel);
         b.telemetry.record_router_dispatch();
         b.record_reason(RouteReason::ContinuationPin);
+        self.record_priority(priority);
         if exclude_mask != 0 {
             b.failovers_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -1425,6 +2206,7 @@ impl Router {
             router: Arc::clone(self),
             backend_idx: pinned_idx,
             reason: RouteReason::ContinuationPin,
+            priority,
             prefill_tokens: 0,
             prefill_released: AtomicBool::new(false),
             completed: AtomicBool::new(false),
@@ -1443,6 +2225,385 @@ impl Router {
         info: &AdapterRequestInfo,
         exclude_mask: u64,
     ) -> Option<RequestLease> {
+        match self.acquire_for_adapters_with_priority(
+            info,
+            RequestPriority::Normal,
+            AcquireMode::Immediate,
+            exclude_mask,
+        ) {
+            AcquireOutcome::Admitted(lease) => Some(lease),
+            AcquireOutcome::ShouldQueue | AcquireOutcome::NoHealthyBackends => None,
+        }
+    }
+
+    /// Adapter-cohort backend selection with explicit [`RequestPriority`] and [`AcquireMode`].
+    pub fn acquire_for_adapters_with_priority(
+        self: &Arc<Self>,
+        info: &AdapterRequestInfo,
+        priority: RequestPriority,
+        mode: AcquireMode,
+        exclude_mask: u64,
+    ) -> AcquireOutcome {
+        match self.acquire_for_adapters_inner(info, exclude_mask, priority, mode) {
+            AcquireOutcomeInternal::Admitted(lease, _) => AcquireOutcome::Admitted(lease),
+            AcquireOutcomeInternal::ShouldQueue => AcquireOutcome::ShouldQueue,
+            AcquireOutcomeInternal::NoHealthyBackends => AcquireOutcome::NoHealthyBackends,
+        }
+    }
+
+    /// Adapter-cohort backend selection backed by the bounded priority backfill queue when
+    /// `max_queue_depth > 0`.
+    pub async fn acquire_for_adapters_or_queue(
+        self: &Arc<Self>,
+        info: &AdapterRequestInfo,
+        priority: RequestPriority,
+        exclude_mask: u64,
+    ) -> Result<RequestLease, QueueError> {
+        let req_mask = self.compute_adapter_backend_mask(info, exclude_mask);
+        self.run_queued_acquire(priority, req_mask, exclude_mask, |mode, attempt_exclude| {
+            self.acquire_for_adapters_inner(info, attempt_exclude, priority, mode)
+        })
+        .await
+    }
+
+    async fn run_queued_acquire<F>(
+        self: &Arc<Self>,
+        priority: RequestPriority,
+        req_mask: u64,
+        base_exclude_mask: u64,
+        mut try_acquire: F,
+    ) -> Result<RequestLease, QueueError>
+    where
+        F: FnMut(AcquireMode, u64) -> AcquireOutcomeInternal,
+    {
+        let cfg = self.config();
+        if cfg.max_queue_depth == 0 {
+            return match try_acquire(AcquireMode::Immediate, base_exclude_mask) {
+                AcquireOutcomeInternal::Admitted(lease, _) => Ok(lease),
+                AcquireOutcomeInternal::ShouldQueue | AcquireOutcomeInternal::NoHealthyBackends => {
+                    Err(QueueError::NoHealthyBackends)
+                }
+            };
+        }
+
+        // Fast path: when no higher-or-equal priority waiter claims all of our capable backends,
+        // try strict admission on the unblocked backend subset without enqueueing.
+        if self.queue.is_shutting_down() {
+            return Err(QueueError::ShuttingDown);
+        }
+        if req_mask == 0 {
+            return Err(QueueError::NoHealthyBackends);
+        }
+        let blocked_mask = if self.queue.depth_total() == 0 {
+            0u64
+        } else {
+            let state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutting_down {
+                return Err(QueueError::ShuttingDown);
+            }
+            BackfillQueue::blocked_mask_locked(&state, priority, Instant::now())
+        };
+        let can_try_fast = blocked_mask == 0 || (req_mask & !blocked_mask) != 0;
+        if can_try_fast {
+            let fast_exclude = base_exclude_mask | blocked_mask;
+            match try_acquire(
+                AcquireMode::StrictCapacity {
+                    allow_soft_cap_burst: false,
+                },
+                fast_exclude,
+            ) {
+                AcquireOutcomeInternal::Admitted(lease, _) => return Ok(lease),
+                AcquireOutcomeInternal::NoHealthyBackends if blocked_mask == 0 => {
+                    return Err(QueueError::NoHealthyBackends);
+                }
+                AcquireOutcomeInternal::ShouldQueue | AcquireOutcomeInternal::NoHealthyBackends => {
+                }
+            }
+        }
+
+        let enqueued_at = Instant::now();
+        let mut timeout_dur = Duration::from_millis(cfg.queue_timeout_ms.max(1));
+        let mut timeout_at = tokio::time::Instant::from_std(enqueued_at + timeout_dur);
+        let mut allow_soft_cap_burst = false;
+        let mut soft_burst_at = if priority < RequestPriority::High && cfg.soft_cap_wait_ms > 0 {
+            Some(tokio::time::Instant::from_std(
+                enqueued_at + Duration::from_millis(cfg.soft_cap_wait_ms),
+            ))
+        } else {
+            None
+        };
+        let promote_at = enqueued_at + low_aging_threshold(cfg.queue_timeout_ms);
+
+        let (waiter_id, waiter_notify, initial_attempt) = {
+            let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutting_down {
+                return Err(QueueError::ShuttingDown);
+            }
+            let live_max_depth = self.queue.max_depth_live.load(Ordering::Acquire);
+            if live_max_depth == 0 {
+                drop(state);
+                return match try_acquire(AcquireMode::Immediate, base_exclude_mask) {
+                    AcquireOutcomeInternal::Admitted(lease, _) => Ok(lease),
+                    AcquireOutcomeInternal::ShouldQueue
+                    | AcquireOutcomeInternal::NoHealthyBackends => {
+                        Err(QueueError::NoHealthyBackends)
+                    }
+                };
+            }
+            if state.waiters.len() >= live_max_depth {
+                self.queue
+                    .rejected_full_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(QueueError::QueueFull);
+            }
+            let blocked_now = BackfillQueue::blocked_mask_locked(&state, priority, enqueued_at);
+            let partially_blocked = (req_mask & blocked_now) != 0;
+            let do_initial_try = blocked_now == 0 || (req_mask & !blocked_now) != 0;
+            let initial_exclude = base_exclude_mask | blocked_now;
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            let notify = Arc::new(Notify::new());
+            let has_pending_or_waking =
+                state.pending_wakeups > 0 || state.waiters.iter().any(|w| w.in_flight_wake);
+            let last_tried_gen = if (!do_initial_try || partially_blocked) && has_pending_or_waking
+            {
+                0
+            } else {
+                state.generation
+            };
+            let try_gen = state.generation;
+            state.waiters.push(QueueWaiter {
+                id,
+                priority,
+                backend_mask: req_mask,
+                promote_at,
+                last_tried_gen,
+                in_flight_wake: false,
+                notify: Arc::clone(&notify),
+            });
+            self.queue.inc_depth(priority);
+            self.queue.enqueued_total.fetch_add(1, Ordering::Relaxed);
+            if !do_initial_try && state.pending_wakeups > 0 {
+                BackfillQueue::wake_next_untried_locked(&mut state, enqueued_at);
+            }
+            let init = if do_initial_try {
+                Some((try_gen, false, initial_exclude))
+            } else {
+                None
+            };
+            (id, notify, init)
+        };
+
+        let mut guard = QueueWaiterGuard {
+            queue: &self.queue,
+            id: waiter_id,
+            priority,
+            active: true,
+        };
+
+        let mut next_attempt: Option<(u64, bool, u64)> = initial_attempt;
+
+        loop {
+            if let Some((try_gen, from_wakeup, attempt_exclude)) = next_attempt.take() {
+                let cur_cfg = self.config();
+                timeout_dur = Duration::from_millis(cur_cfg.queue_timeout_ms.max(1));
+                timeout_at = tokio::time::Instant::from_std(enqueued_at + timeout_dur);
+                if priority < RequestPriority::High && !allow_soft_cap_burst {
+                    if cur_cfg.soft_cap_wait_ms > 0 {
+                        let wait = Duration::from_millis(cur_cfg.soft_cap_wait_ms);
+                        if enqueued_at.elapsed() >= wait {
+                            allow_soft_cap_burst = true;
+                            soft_burst_at = None;
+                        } else {
+                            soft_burst_at =
+                                Some(tokio::time::Instant::from_std(enqueued_at + wait));
+                        }
+                    } else {
+                        soft_burst_at = None;
+                    }
+                }
+                let mode = if cur_cfg.max_queue_depth == 0 {
+                    AcquireMode::Immediate
+                } else {
+                    AcquireMode::StrictCapacity {
+                        allow_soft_cap_burst,
+                    }
+                };
+                match try_acquire(mode, attempt_exclude) {
+                    AcquireOutcomeInternal::Admitted(lease, meta) => {
+                        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let was_in_flight = if let Some(pos) =
+                            state.waiters.iter().position(|w| w.id == waiter_id)
+                        {
+                            let removed = state.waiters.remove(pos);
+                            self.queue.dec_depth(priority);
+                            removed.in_flight_wake
+                        } else {
+                            false
+                        };
+                        guard.disarm();
+                        if from_wakeup {
+                            state.pending_wakeups = state.pending_wakeups.saturating_sub(1);
+                        }
+                        self.queue.admitted_total.fetch_add(1, Ordering::Relaxed);
+                        if meta.is_fast_backfill {
+                            self.queue
+                                .backfilled_fast_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        if meta.is_soft_cap_burst {
+                            self.queue
+                                .burst_soft_cap_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        if state.pending_wakeups > 0 || was_in_flight {
+                            BackfillQueue::wake_next_untried_locked(&mut state, Instant::now());
+                        }
+                        return Ok(lease);
+                    }
+                    AcquireOutcomeInternal::NoHealthyBackends
+                        if attempt_exclude == base_exclude_mask =>
+                    {
+                        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let was_in_flight = if let Some(pos) =
+                            state.waiters.iter().position(|w| w.id == waiter_id)
+                        {
+                            let removed = state.waiters.remove(pos);
+                            self.queue.dec_depth(priority);
+                            removed.in_flight_wake
+                        } else {
+                            false
+                        };
+                        guard.disarm();
+                        self.queue.aborted_total.fetch_add(1, Ordering::Relaxed);
+                        if was_in_flight {
+                            BackfillQueue::wake_next_untried_locked(&mut state, Instant::now());
+                        }
+                        return Err(QueueError::NoHealthyBackends);
+                    }
+                    AcquireOutcomeInternal::ShouldQueue
+                    | AcquireOutcomeInternal::NoHealthyBackends => {
+                        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.shutting_down {
+                            if let Some(pos) = state.waiters.iter().position(|w| w.id == waiter_id)
+                            {
+                                state.waiters.remove(pos);
+                                self.queue.dec_depth(priority);
+                            }
+                            guard.disarm();
+                            self.queue.aborted_total.fetch_add(1, Ordering::Relaxed);
+                            return Err(QueueError::ShuttingDown);
+                        }
+                        if enqueued_at.elapsed() >= timeout_dur {
+                            let was_in_flight = if let Some(pos) =
+                                state.waiters.iter().position(|w| w.id == waiter_id)
+                            {
+                                let removed = state.waiters.remove(pos);
+                                self.queue.dec_depth(priority);
+                                removed.in_flight_wake
+                            } else {
+                                false
+                            };
+                            guard.disarm();
+                            self.queue.timed_out_total.fetch_add(1, Ordering::Relaxed);
+                            if from_wakeup || was_in_flight {
+                                BackfillQueue::wake_next_untried_locked(&mut state, Instant::now());
+                            }
+                            return Err(QueueError::TimedOut);
+                        }
+                        if let Some(w) = state.waiters.iter_mut().find(|w| w.id == waiter_id) {
+                            if attempt_exclude == base_exclude_mask {
+                                w.last_tried_gen = w.last_tried_gen.max(try_gen);
+                            }
+                            w.promote_at =
+                                enqueued_at + low_aging_threshold(cur_cfg.queue_timeout_ms);
+                            if from_wakeup {
+                                w.in_flight_wake = false;
+                            }
+                        }
+                        if from_wakeup
+                            || (attempt_exclude != base_exclude_mask && state.pending_wakeups > 0)
+                        {
+                            BackfillQueue::wake_next_untried_locked(&mut state, Instant::now());
+                        }
+                    }
+                }
+            }
+
+            let soft_sleep = async {
+                match soft_burst_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
+            tokio::select! {
+                biased;
+                _ = waiter_notify.notified() => {
+                    let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.shutting_down {
+                        if let Some(pos) = state.waiters.iter().position(|w| w.id == waiter_id) {
+                            state.waiters.remove(pos);
+                            self.queue.dec_depth(priority);
+                        }
+                        guard.disarm();
+                        self.queue.aborted_total.fetch_add(1, Ordering::Relaxed);
+                        return Err(QueueError::ShuttingDown);
+                    }
+                    let try_gen = state.generation;
+                    let from_wakeup = state
+                        .waiters
+                        .iter()
+                        .find(|w| w.id == waiter_id)
+                        .is_some_and(|w| w.in_flight_wake);
+                    next_attempt = Some((try_gen, from_wakeup, base_exclude_mask));
+                }
+                _ = soft_sleep => {
+                    allow_soft_cap_burst = true;
+                    soft_burst_at = None;
+                    let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.shutting_down {
+                        if let Some(pos) = state.waiters.iter().position(|w| w.id == waiter_id) {
+                            state.waiters.remove(pos);
+                            self.queue.dec_depth(priority);
+                        }
+                        guard.disarm();
+                        self.queue.aborted_total.fetch_add(1, Ordering::Relaxed);
+                        return Err(QueueError::ShuttingDown);
+                    }
+                    let try_gen = state.generation;
+                    drop(state);
+                    next_attempt = Some((try_gen, false, base_exclude_mask));
+                }
+                _ = tokio::time::sleep_until(timeout_at) => {
+                    let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let was_in_flight = if let Some(pos) =
+                        state.waiters.iter().position(|w| w.id == waiter_id)
+                    {
+                        let removed = state.waiters.remove(pos);
+                        self.queue.dec_depth(priority);
+                        removed.in_flight_wake
+                    } else {
+                        false
+                    };
+                    guard.disarm();
+                    self.queue.timed_out_total.fetch_add(1, Ordering::Relaxed);
+                    if was_in_flight {
+                        BackfillQueue::wake_next_untried_locked(&mut state, Instant::now());
+                    }
+                    return Err(QueueError::TimedOut);
+                }
+            }
+        }
+    }
+
+    fn acquire_for_adapters_inner(
+        self: &Arc<Self>,
+        info: &AdapterRequestInfo,
+        exclude_mask: u64,
+        priority: RequestPriority,
+        mode: AcquireMode,
+    ) -> AcquireOutcomeInternal {
         let cfg = self.config();
         let num = self.backends.len();
         let requested_model = info.model.as_deref();
@@ -1483,7 +2644,7 @@ impl Router {
         } else if !sleeping_idxs.is_empty() {
             (true, sleeping_idxs)
         } else {
-            return None;
+            return AcquireOutcomeInternal::NoHealthyBackends;
         };
 
         if let Some(model) = requested_model {
@@ -1503,7 +2664,7 @@ impl Router {
                     .iter()
                     .all(|&i| backend_serves(&self.backends[i], model).is_some());
                 if any_known_serves && all_eligible_know_models {
-                    return None;
+                    return AcquireOutcomeInternal::NoHealthyBackends;
                 }
             }
         }
@@ -1513,7 +2674,7 @@ impl Router {
         // keep eligible backends so upstream Helios returns its canonical HTTP 400 error.
         // If a known-capable backend exists but is currently unavailable/draining/excluded
         // and all remaining eligible backends report `/v1/adapters` without it, fail closed
-        // with `None` (HTTP 503) instead of returning a bogus HTTP 400 from an uncapable peer.
+        // with `NoHealthyBackends` (HTTP 503) instead of returning a bogus HTTP 400 from an uncapable peer.
         let mut resolved_cohorts: Vec<Option<CanonicalCohort>> = vec![None; num];
         let mut has_nonempty_specs = false;
         if let Ok(ref specs) = info.adapters {
@@ -1539,7 +2700,7 @@ impl Router {
                     .iter()
                     .all(|&i| self.backends[i].telemetry.adapters_cache().supported);
                 if any_known_resolves && all_eligible_supported {
-                    return None;
+                    return AcquireOutcomeInternal::NoHealthyBackends;
                 }
             }
         }
@@ -1553,9 +2714,17 @@ impl Router {
                 || !b.effective_active_cohort().is_base()
         });
 
+        let allow_soft_cap_burst = matches!(
+            mode,
+            AcquireMode::StrictCapacity {
+                allow_soft_cap_burst: true
+            }
+        );
+
         struct AdapterCand {
             idx: usize,
             weight: f64,
+            soft_cap: usize,
             effective_active: u64,
             projected_norm_load: f64,
             routed_total: u64,
@@ -1569,6 +2738,8 @@ impl Router {
         for &idx in &eligible {
             let b = &self.backends[idx];
             let weight = b.weight();
+            let reserve = b.reserve();
+            let soft_cap = b.soft_cap();
             let router_inflight = b.inflight_requests() as u64;
             let snap = b.telemetry.snapshot();
             let completed_since_scrape = snap
@@ -1579,6 +2750,7 @@ impl Router {
             } else {
                 router_inflight
             };
+            let slot_cap = backend_slot_cap(&snap);
             let projected_norm_load = (effective_active as f64 + 1.0) / weight;
             let is_saturated = is_backend_saturated(
                 &snap,
@@ -1586,7 +2758,24 @@ impl Router {
                 effective_active,
                 completed_since_scrape,
             );
+            let is_reserve_protected = priority < RequestPriority::High
+                && reserve > 0
+                && slot_cap > 0
+                && effective_active >= slot_cap.saturating_sub(reserve as u64);
+            let is_soft_capped = priority < RequestPriority::High
+                && !allow_soft_cap_burst
+                && soft_cap > 0
+                && effective_active >= soft_cap as u64;
+
+            if matches!(mode, AcquireMode::StrictCapacity { .. })
+                && (is_saturated || is_reserve_protected || is_soft_capped)
+            {
+                continue;
+            }
+
             let sat_penalty = if is_saturated { 100_000.0 } else { 0.0 };
+            let reserve_penalty = if is_reserve_protected { 50_000.0 } else { 0.0 };
+            let soft_cap_penalty = if is_soft_capped { 25_000.0 } else { 0.0 };
             let load_cost = projected_norm_load * 10.0;
             let queue_cost = if snap.flare.scraped {
                 (snap.flare.pending_requests as f64) * 35.0
@@ -1613,14 +2802,20 @@ impl Router {
             cands.push(AdapterCand {
                 idx,
                 weight,
+                soft_cap,
                 effective_active,
                 projected_norm_load,
                 routed_total: b.routed_total.load(Ordering::Relaxed),
                 exact_cohort_match,
                 resolved,
                 adapters_supported: cache.supported,
-                score: sat_penalty + load_cost + queue_cost - cohort_credit,
+                score: sat_penalty + reserve_penalty + soft_cap_penalty + load_cost + queue_cost
+                    - cohort_credit,
             });
+        }
+
+        if cands.is_empty() {
+            return AcquireOutcomeInternal::ShouldQueue;
         }
 
         let cursor = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
@@ -1649,6 +2844,18 @@ impl Router {
         }
 
         let chosen = &cands[best_pos];
+        let min_backend_weight = self
+            .backends
+            .iter()
+            .map(|b| b.weight())
+            .fold(f64::INFINITY, f64::min);
+        let any_soft_cap_configured = self.backends.iter().any(|b| b.soft_cap() > 0);
+        let meta = AdmittedMeta {
+            is_fast_backfill: chosen.soft_cap == 0
+                && (any_soft_cap_configured || chosen.weight > min_backend_weight + 1e-9),
+            is_soft_cap_burst: chosen.soft_cap > 0
+                && chosen.effective_active >= chosen.soft_cap as u64,
+        };
         let reason = if exclude_mask != 0 || using_sleeping_fallback {
             RouteReason::Fallback
         } else if chosen.exact_cohort_match {
@@ -1668,21 +2875,26 @@ impl Router {
         backend.inflight_requests.fetch_add(1, Ordering::AcqRel);
         backend.telemetry.record_router_dispatch();
         backend.record_reason(reason);
+        self.record_priority(priority);
         if exclude_mask != 0 {
             backend.failovers_total.fetch_add(1, Ordering::Relaxed);
         }
 
-        Some(RequestLease {
-            router: Arc::clone(self),
-            backend_idx,
-            reason,
-            prefill_tokens: 0,
-            prefill_released: AtomicBool::new(false),
-            completed: AtomicBool::new(false),
-            dispatched_at: Instant::now(),
-            prefix_analysis: None,
-            optimistic_cohort_rollback,
-        })
+        AcquireOutcomeInternal::Admitted(
+            RequestLease {
+                router: Arc::clone(self),
+                backend_idx,
+                reason,
+                priority,
+                prefill_tokens: 0,
+                prefill_released: AtomicBool::new(false),
+                completed: AtomicBool::new(false),
+                dispatched_at: Instant::now(),
+                prefix_analysis: None,
+                optimistic_cohort_rollback,
+            },
+            meta,
+        )
     }
 
     fn acquire_inner(
@@ -1691,7 +2903,9 @@ impl Router {
         explicit_pin_id: Option<&str>,
         allow_draining_pin: bool,
         exclude_mask: u64,
-    ) -> Option<RequestLease> {
+        priority: RequestPriority,
+        mode: AcquireMode,
+    ) -> AcquireOutcomeInternal {
         let cfg = self.config();
         let num = self.backends.len();
         let requested_model = analysis.as_ref().and_then(|a| a.model.as_deref());
@@ -1745,6 +2959,57 @@ impl Router {
                 _ => true,
             };
             if health_ok && model_ok {
+                // Enforce StrictCapacity (`reserve`, `soft_cap`, saturation) on inference turns
+                // (`POST /v1/responses` with `previous_response_id`) while keeping lightweight
+                // item operations (`GET`/`DELETE`/`cancel` `/v1/responses/{id}`) immediate.
+                let mut meta = AdmittedMeta::default();
+                if explicit_pin_id.is_none()
+                    && let AcquireMode::StrictCapacity {
+                        allow_soft_cap_burst,
+                    } = mode
+                {
+                    let router_inflight = b.inflight_requests() as u64;
+                    let snap = b.telemetry.snapshot();
+                    let completed_since_scrape = snap
+                        .completions_total
+                        .saturating_sub(snap.scrape_completions_baseline);
+                    let effective_active = if snap.flare.scraped {
+                        router_inflight.saturating_add(snap.external_active_requests)
+                    } else {
+                        router_inflight
+                    };
+                    let slot_cap = backend_slot_cap(&snap);
+                    let reserve = b.reserve();
+                    let soft_cap = b.soft_cap();
+                    let is_saturated = is_backend_saturated(
+                        &snap,
+                        router_inflight,
+                        effective_active,
+                        completed_since_scrape,
+                    );
+                    let is_reserve_protected = priority < RequestPriority::High
+                        && reserve > 0
+                        && slot_cap > 0
+                        && effective_active >= slot_cap.saturating_sub(reserve as u64);
+                    let is_soft_capped = priority < RequestPriority::High
+                        && !allow_soft_cap_burst
+                        && soft_cap > 0
+                        && effective_active >= soft_cap as u64;
+                    if is_saturated || is_reserve_protected || is_soft_capped {
+                        return AcquireOutcomeInternal::ShouldQueue;
+                    }
+                    let min_backend_weight = self
+                        .backends
+                        .iter()
+                        .map(|other| other.weight())
+                        .fold(f64::INFINITY, f64::min);
+                    let any_soft_cap_configured = self.backends.iter().any(|o| o.soft_cap() > 0);
+                    meta = AdmittedMeta {
+                        is_fast_backfill: soft_cap == 0
+                            && (any_soft_cap_configured || b.weight() > min_backend_weight + 1e-9),
+                        is_soft_cap_burst: soft_cap > 0 && effective_active >= soft_cap as u64,
+                    };
+                }
                 let prefill_tokens = match analysis.as_ref() {
                     Some(a) if a.has_prefix() => {
                         let matches = self.prefix_index.match_backends(a, num);
@@ -1760,20 +3025,25 @@ impl Router {
                         .fetch_add(prefill_tokens, Ordering::AcqRel);
                 }
                 b.record_reason(RouteReason::ResponsePin);
+                self.record_priority(priority);
                 if exclude_mask != 0 {
                     b.failovers_total.fetch_add(1, Ordering::Relaxed);
                 }
-                return Some(RequestLease {
-                    router: Arc::clone(self),
-                    backend_idx: pinned_idx,
-                    reason: RouteReason::ResponsePin,
-                    prefill_tokens,
-                    prefill_released: AtomicBool::new(false),
-                    completed: AtomicBool::new(false),
-                    dispatched_at: Instant::now(),
-                    prefix_analysis: analysis,
-                    optimistic_cohort_rollback: None,
-                });
+                return AcquireOutcomeInternal::Admitted(
+                    RequestLease {
+                        router: Arc::clone(self),
+                        backend_idx: pinned_idx,
+                        reason: RouteReason::ResponsePin,
+                        priority,
+                        prefill_tokens,
+                        prefill_released: AtomicBool::new(false),
+                        completed: AtomicBool::new(false),
+                        dispatched_at: Instant::now(),
+                        prefix_analysis: analysis,
+                        optimistic_cohort_rollback: None,
+                    },
+                    meta,
+                );
             }
         }
 
@@ -1796,7 +3066,7 @@ impl Router {
         } else if !sleeping_idxs.is_empty() {
             (true, sleeping_idxs)
         } else {
-            return None;
+            return AcquireOutcomeInternal::NoHealthyBackends;
         };
 
         // Step 2: Optional model-capability filtering when backends advertise models.
@@ -1817,7 +3087,7 @@ impl Router {
                     .iter()
                     .all(|&i| backend_serves(&self.backends[i], model).is_some());
                 if any_known_serves && all_eligible_know_models {
-                    return None;
+                    return AcquireOutcomeInternal::NoHealthyBackends;
                 }
             }
         }
@@ -1830,11 +3100,18 @@ impl Router {
 
         let req_total_tokens = analysis.as_ref().map(|a| a.estimated_tokens).unwrap_or(0);
         let threshold = cfg.prefill_busy_threshold;
+        let allow_soft_cap_burst = matches!(
+            mode,
+            AcquireMode::StrictCapacity {
+                allow_soft_cap_burst: true
+            }
+        );
 
         // Snapshot candidate telemetry once for a consistent scoring pass.
         struct Candidate {
             idx: usize,
             weight: f64,
+            soft_cap: usize,
             snap: TelemetrySnapshot,
             selene_scope_id: Option<String>,
             effective_active: u64,
@@ -1842,6 +3119,8 @@ impl Router {
             prefill_tokens: u64,
             is_prefill_busy: bool,
             is_saturated: bool,
+            is_reserve_protected: bool,
+            is_soft_capped: bool,
             routed_total: u64,
             pmatch: PrefixMatch,
             base_score: f64,
@@ -1849,12 +3128,13 @@ impl Router {
         }
 
         let mut cands: Vec<Candidate> = Vec::with_capacity(eligible.len());
-        let mut min_projected_norm_load = f64::INFINITY;
-        let mut any_non_prefill_busy = false;
+        let mut selene_best_prefix: HashMap<String, PrefixMatch> = HashMap::new();
 
         for &idx in &eligible {
             let b = &self.backends[idx];
             let weight = b.weight();
+            let reserve = b.reserve();
+            let soft_cap = b.soft_cap();
             let router_inflight = b.inflight_requests() as u64;
             let snap = b.telemetry.snapshot();
             let selene_scope_id = b
@@ -1869,8 +3149,8 @@ impl Router {
             } else {
                 router_inflight
             };
+            let slot_cap = backend_slot_cap(&snap);
             let projected_norm_load = (effective_active as f64 + 1.0) / weight;
-            min_projected_norm_load = min_projected_norm_load.min(projected_norm_load);
 
             let prefill_tokens = b.inflight_prefill_tokens();
             // On healthy disaggregated Decode backends (delegating prefill off-GPU without
@@ -1887,13 +3167,41 @@ impl Router {
                 effective_active,
                 completed_since_scrape,
             );
-            if !is_prefill_busy && !is_saturated {
-                any_non_prefill_busy = true;
+            let is_reserve_protected = priority < RequestPriority::High
+                && reserve > 0
+                && slot_cap > 0
+                && effective_active >= slot_cap.saturating_sub(reserve as u64);
+            let is_soft_capped = priority < RequestPriority::High
+                && !allow_soft_cap_burst
+                && soft_cap > 0
+                && effective_active >= soft_cap as u64;
+
+            // Track best warm prefix per shared Selene scope across ALL eligible peers (even if
+            // the warm fast peer is saturated or slush-protected) so same-pool peers keep
+            // secondary Selene-restore affinity when spilling.
+            let pmatch = matches[idx];
+            if let Some(ref sid) = selene_scope_id
+                && (pmatch.matched_blocks > 0 || pmatch.matched_bytes > 0)
+            {
+                let best = selene_best_prefix.entry(sid.clone()).or_default();
+                if pmatch.matched_blocks > best.matched_blocks
+                    || (pmatch.matched_blocks == best.matched_blocks
+                        && pmatch.matched_bytes > best.matched_bytes)
+                {
+                    *best = pmatch;
+                }
+            }
+
+            if matches!(mode, AcquireMode::StrictCapacity { .. })
+                && (is_saturated || is_reserve_protected || is_soft_capped)
+            {
+                continue;
             }
 
             cands.push(Candidate {
                 idx,
                 weight,
+                soft_cap,
                 snap,
                 selene_scope_id,
                 effective_active,
@@ -1901,40 +3209,48 @@ impl Router {
                 prefill_tokens,
                 is_prefill_busy,
                 is_saturated,
+                is_reserve_protected,
+                is_soft_capped,
                 routed_total: b.routed_total.load(Ordering::Relaxed),
-                pmatch: matches[idx],
+                pmatch,
                 base_score: 0.0,
                 full_score: 0.0,
             });
         }
 
+        if cands.is_empty() {
+            return AcquireOutcomeInternal::ShouldQueue;
+        }
+
+        let is_unconstrained =
+            |c: &Candidate| !c.is_saturated && !c.is_reserve_protected && !c.is_soft_capped;
+        let any_unconstrained = cands.iter().any(is_unconstrained);
+        let min_projected_norm_load = cands
+            .iter()
+            .filter(|c| !any_unconstrained || is_unconstrained(c))
+            .map(|c| c.projected_norm_load)
+            .fold(f64::INFINITY, f64::min);
+        let any_non_prefill_busy = cands
+            .iter()
+            .any(|c| !c.is_prefill_busy && is_unconstrained(c));
+
         // Auto-discover shared Selene pool groups from matching ready `scope_id` values.
         let mut selene_scope_counts: HashMap<String, usize> = HashMap::new();
         let mut selene_min_norm_load: HashMap<String, f64> = HashMap::new();
         let mut selene_any_idle_prefill: HashMap<String, bool> = HashMap::new();
-        let mut selene_best_prefix: HashMap<String, PrefixMatch> = HashMap::new();
         for c in &cands {
-            if let Some(ref sid) = c.selene_scope_id {
-                if !c.is_saturated {
-                    *selene_scope_counts.entry(sid.clone()).or_insert(0) += 1;
-                    let entry_min = selene_min_norm_load
-                        .entry(sid.clone())
-                        .or_insert(f64::INFINITY);
-                    if c.projected_norm_load < *entry_min {
-                        *entry_min = c.projected_norm_load;
-                    }
-                    if !c.is_prefill_busy {
-                        selene_any_idle_prefill.insert(sid.clone(), true);
-                    }
+            if let Some(ref sid) = c.selene_scope_id
+                && is_unconstrained(c)
+            {
+                *selene_scope_counts.entry(sid.clone()).or_insert(0) += 1;
+                let entry_min = selene_min_norm_load
+                    .entry(sid.clone())
+                    .or_insert(f64::INFINITY);
+                if c.projected_norm_load < *entry_min {
+                    *entry_min = c.projected_norm_load;
                 }
-                if c.pmatch.matched_blocks > 0 || c.pmatch.matched_bytes > 0 {
-                    let best = selene_best_prefix.entry(sid.clone()).or_default();
-                    if c.pmatch.matched_blocks > best.matched_blocks
-                        || (c.pmatch.matched_blocks == best.matched_blocks
-                            && c.pmatch.matched_bytes > best.matched_bytes)
-                    {
-                        *best = c.pmatch;
-                    }
+                if !c.is_prefill_busy {
+                    selene_any_idle_prefill.insert(sid.clone(), true);
                 }
             }
         }
@@ -1968,10 +3284,16 @@ impl Router {
         };
         let any_non_prefill_busy_within_imbalance = cands
             .iter()
-            .any(|c| !c.is_prefill_busy && !c.is_saturated && !is_over_imbalance(c));
+            .any(|c| !c.is_prefill_busy && is_unconstrained(c) && !is_over_imbalance(c));
         for c in &mut cands {
             let snap = &c.snap;
             let sat_penalty = if c.is_saturated { 100_000.0 } else { 0.0 };
+            let reserve_penalty = if c.is_reserve_protected {
+                50_000.0
+            } else {
+                0.0
+            };
+            let soft_cap_penalty = if c.is_soft_capped { 25_000.0 } else { 0.0 };
             let load_cost = c.projected_norm_load * 10.0;
             let queue_cost = if snap.flare.scraped {
                 (snap.flare.pending_requests as f64) * 35.0
@@ -2083,9 +3405,15 @@ impl Router {
                 }
             };
 
-            let base_score =
-                sat_penalty + load_cost + queue_cost + handoff_cost + kv_cost + preemption_cost
-                    - prefix_credit;
+            let base_score = sat_penalty
+                + reserve_penalty
+                + soft_cap_penalty
+                + load_cost
+                + queue_cost
+                + handoff_cost
+                + kv_cost
+                + preemption_cost
+                - prefix_credit;
 
             let soft_pd_penalty = if cfg.policy == RoutingPolicy::SoftPd
                 && c.is_prefill_busy
@@ -2148,6 +3476,19 @@ impl Router {
         let chosen = &cands[chosen_pos];
         let base_best = &cands[base_pos];
 
+        let min_backend_weight = self
+            .backends
+            .iter()
+            .map(|b| b.weight())
+            .fold(f64::INFINITY, f64::min);
+        let any_soft_cap_configured = self.backends.iter().any(|b| b.soft_cap() > 0);
+        let meta = AdmittedMeta {
+            is_fast_backfill: chosen.soft_cap == 0
+                && (any_soft_cap_configured || chosen.weight > min_backend_weight + 1e-9),
+            is_soft_cap_burst: chosen.soft_cap > 0
+                && chosen.effective_active >= chosen.soft_cap as u64,
+        };
+
         let reason = if exclude_mask != 0 || using_sleeping_fallback {
             RouteReason::Fallback
         } else if cfg.policy == RoutingPolicy::SoftPd
@@ -2181,21 +3522,26 @@ impl Router {
                 .fetch_add(prefill_tokens, Ordering::AcqRel);
         }
         backend.record_reason(reason);
+        self.record_priority(priority);
         if exclude_mask != 0 {
             backend.failovers_total.fetch_add(1, Ordering::Relaxed);
         }
 
-        Some(RequestLease {
-            router: Arc::clone(self),
-            backend_idx,
-            reason,
-            prefill_tokens,
-            prefill_released: AtomicBool::new(false),
-            completed: AtomicBool::new(false),
-            dispatched_at: Instant::now(),
-            prefix_analysis: analysis,
-            optimistic_cohort_rollback: None,
-        })
+        AcquireOutcomeInternal::Admitted(
+            RequestLease {
+                router: Arc::clone(self),
+                backend_idx,
+                reason,
+                priority,
+                prefill_tokens,
+                prefill_released: AtomicBool::new(false),
+                completed: AtomicBool::new(false),
+                dispatched_at: Instant::now(),
+                prefix_analysis: analysis,
+                optimistic_cohort_rollback: None,
+            },
+            meta,
+        )
     }
 
     /// Build JSON status payload for `GET /status`.
@@ -2257,6 +3603,8 @@ impl Router {
                 "id": b.id,
                 "url": b.url,
                 "weight": b.weight(),
+                "reserve": b.reserve(),
+                "soft_cap": b.soft_cap(),
                 "health": snap.health,
                 "draining": draining,
                 "inflight_requests": inflight,
@@ -2299,6 +3647,7 @@ impl Router {
             0.0
         };
         let ttft = self.ttft.summary();
+        let backfill_queue = self.queue.status(&cfg);
 
         serde_json::json!({
             "status": if healthy_backends > 0 { "ok" } else { "degraded" },
@@ -2328,6 +3677,10 @@ impl Router {
             "total_adapter_cohort_hits": total_adapter_cohort_hits,
             "prefix_hit_rate": prefix_hit_rate,
             "total_soft_pd_steers": total_soft_pd_steers,
+            "total_priority_high": self.priority_high_total.load(Ordering::Relaxed),
+            "total_priority_normal": self.priority_normal_total.load(Ordering::Relaxed),
+            "total_priority_low": self.priority_low_total.load(Ordering::Relaxed),
+            "backfill_queue": backfill_queue,
             "ttft": ttft,
             "aliases": cfg.aliases,
             "backends": backends_json,
@@ -2559,6 +3912,123 @@ impl Router {
         let _ = writeln!(out, "iris_ttft_seconds_sum {sum_secs:.6}");
         let _ = writeln!(out, "iris_ttft_seconds_count {count}");
 
+        out.push_str(
+            "# HELP iris_requests_by_priority_total Total routed requests by priority tier.\n",
+        );
+        out.push_str("# TYPE iris_requests_by_priority_total counter\n");
+        let _ = writeln!(
+            out,
+            "iris_requests_by_priority_total{{priority=\"high\"}} {}",
+            self.priority_high_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "iris_requests_by_priority_total{{priority=\"normal\"}} {}",
+            self.priority_normal_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "iris_requests_by_priority_total{{priority=\"low\"}} {}",
+            self.priority_low_total.load(Ordering::Relaxed)
+        );
+
+        let q = self.backfill_queue_status();
+        out.push_str(
+            "# HELP iris_backfill_queue_depth Current queued requests waiting in the Iris backfill queue by priority.\n",
+        );
+        out.push_str("# TYPE iris_backfill_queue_depth gauge\n");
+        let _ = writeln!(
+            out,
+            "iris_backfill_queue_depth{{priority=\"high\"}} {}",
+            q.depth_high
+        );
+        let _ = writeln!(
+            out,
+            "iris_backfill_queue_depth{{priority=\"normal\"}} {}",
+            q.depth_normal
+        );
+        let _ = writeln!(
+            out,
+            "iris_backfill_queue_depth{{priority=\"low\"}} {}",
+            q.depth_low
+        );
+
+        out.push_str(
+            "# HELP iris_backfill_queue_enqueued_total Total requests enqueued into the Iris backfill queue.\n",
+        );
+        out.push_str("# TYPE iris_backfill_queue_enqueued_total counter\n");
+        let _ = writeln!(
+            out,
+            "iris_backfill_queue_enqueued_total {}",
+            q.enqueued_total
+        );
+
+        out.push_str(
+            "# HELP iris_backfill_queue_admitted_total Total queued requests admitted to a backend slot.\n",
+        );
+        out.push_str("# TYPE iris_backfill_queue_admitted_total counter\n");
+        let _ = writeln!(
+            out,
+            "iris_backfill_queue_admitted_total {}",
+            q.admitted_total
+        );
+
+        out.push_str(
+            "# HELP iris_backfill_queue_backfilled_fast_total Total queued requests backfilled onto a fast-tier backend.\n",
+        );
+        out.push_str("# TYPE iris_backfill_queue_backfilled_fast_total counter\n");
+        let _ = writeln!(
+            out,
+            "iris_backfill_queue_backfilled_fast_total {}",
+            q.backfilled_fast_total
+        );
+
+        out.push_str(
+            "# HELP iris_backfill_queue_burst_soft_cap_total Total queued requests admitted above slow-tier soft_cap after waiting.\n",
+        );
+        out.push_str("# TYPE iris_backfill_queue_burst_soft_cap_total counter\n");
+        let _ = writeln!(
+            out,
+            "iris_backfill_queue_burst_soft_cap_total {}",
+            q.burst_soft_cap_total
+        );
+
+        out.push_str(
+            "# HELP iris_backfill_queue_rejected_full_total Total requests rejected with HTTP 429 because the backfill queue was full.\n",
+        );
+        out.push_str("# TYPE iris_backfill_queue_rejected_full_total counter\n");
+        let _ = writeln!(
+            out,
+            "iris_backfill_queue_rejected_full_total {}",
+            q.rejected_full_total
+        );
+
+        out.push_str(
+            "# HELP iris_backfill_queue_timed_out_total Total queued requests timed out with HTTP 503.\n",
+        );
+        out.push_str("# TYPE iris_backfill_queue_timed_out_total counter\n");
+        let _ = writeln!(
+            out,
+            "iris_backfill_queue_timed_out_total {}",
+            q.timed_out_total
+        );
+
+        out.push_str(
+            "# HELP iris_backfill_queue_cancelled_total Total queued requests cancelled on client disconnect.\n",
+        );
+        out.push_str("# TYPE iris_backfill_queue_cancelled_total counter\n");
+        let _ = writeln!(
+            out,
+            "iris_backfill_queue_cancelled_total {}",
+            q.cancelled_total
+        );
+
+        out.push_str(
+            "# HELP iris_backfill_queue_aborted_total Total queued requests aborted due to shutdown or loss of all healthy backends.\n",
+        );
+        out.push_str("# TYPE iris_backfill_queue_aborted_total counter\n");
+        let _ = writeln!(out, "iris_backfill_queue_aborted_total {}", q.aborted_total);
+
         out.push_str("# HELP iris_uptime_seconds Elapsed seconds since iris started.\n");
         out.push_str("# TYPE iris_uptime_seconds gauge\n");
         let _ = writeln!(
@@ -2568,6 +4038,19 @@ impl Router {
         );
 
         out
+    }
+}
+
+#[inline]
+fn backend_slot_cap(snap: &TelemetrySnapshot) -> u64 {
+    if snap.max_concurrency > 0 {
+        snap.max_concurrency as u64
+    } else if snap.flare.scraped {
+        snap.flare
+            .active_requests
+            .saturating_add(snap.flare.free_request_slots)
+    } else {
+        0
     }
 }
 
@@ -2601,7 +4084,8 @@ fn is_backend_saturated(
             return true;
         }
     }
-    snap.max_concurrency > 0 && effective_active >= snap.max_concurrency as u64
+    let slot_cap = backend_slot_cap(snap);
+    slot_cap > 0 && effective_active >= slot_cap
 }
 
 fn escape_prom_label(s: &str) -> String {
@@ -2625,6 +4109,7 @@ pub struct RequestLease {
     router: Arc<Router>,
     backend_idx: usize,
     reason: RouteReason,
+    priority: RequestPriority,
     prefill_tokens: u64,
     prefill_released: AtomicBool,
     completed: AtomicBool,
@@ -2652,6 +4137,10 @@ impl RequestLease {
 
     pub fn reason(&self) -> RouteReason {
         self.reason
+    }
+
+    pub fn priority(&self) -> RequestPriority {
+        self.priority
     }
 
     pub fn prefill_tokens(&self) -> u64 {
@@ -2701,6 +4190,7 @@ impl Drop for RequestLease {
             }
         }
         backend.telemetry.record_router_completion();
+        self.router.notify_slot_available();
         if !self.completed.load(Ordering::Acquire) {
             backend.aborts_total.fetch_add(1, Ordering::Relaxed);
         }

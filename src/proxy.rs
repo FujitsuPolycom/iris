@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http::header::{
     ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST,
-    HeaderName, HeaderValue, WWW_AUTHENTICATE,
+    HeaderName, HeaderValue, RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
@@ -38,15 +38,28 @@ use crate::metrics::{
 };
 use crate::prefix::is_valid_response_id;
 use crate::router::{
-    ProxyBodyPrep, ReloadSummary, RequestLease, Router, prepare_adapter_json_request,
-    prepare_proxy_request, rewrite_json_model_in_place,
+    AcquireMode, AcquireOutcome, ProxyBodyPrep, QueueError, ReloadSummary, RequestLease,
+    RequestPriority, Router, prepare_adapter_json_request, prepare_proxy_request,
+    rewrite_json_model_in_place,
 };
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 30_000;
 pub const HEADER_ROUTER_BACKEND: &str = "x-iris-backend";
 pub const HEADER_ROUTER_REASON: &str = "x-iris-reason";
+pub const HEADER_PRIORITY: &str = "x-iris-priority";
 pub const HEADER_REQUEST_ID: &str = "x-request-id";
+
+/// Parse a single caller-supplied `x-iris-priority` header (`high` | `normal` | `low`).
+/// Duplicate or unrecognized header values return `None` so routing falls back cleanly.
+pub(crate) fn parse_priority_header(headers: &http::HeaderMap) -> Option<RequestPriority> {
+    let mut iter = headers.get_all(HEADER_PRIORITY).iter();
+    let val = iter.next()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    val.to_str().ok().and_then(RequestPriority::parse_str)
+}
 
 const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "connection",
@@ -974,10 +987,12 @@ pub async fn serve_with_admin(
         }
     }
 
-    // Stop accepting new connections immediately and signal active HTTP/1.1 connections to drain.
+    // Stop accepting new connections immediately, release any queued backfill waiters with 503,
+    // and signal active HTTP/1.1 + HTTP/2 connections to drain.
     drop(listener);
     drop(admin_listener);
     state.shutting_down.store(true, Ordering::Release);
+    state.router.begin_shutdown();
     drop(scrapers);
     let _ = shutdown_tx.send(true);
 
@@ -1492,6 +1507,12 @@ async fn handle_models(state: Arc<ProxyState>) -> Response<ProxyBody> {
                         serde_json::Value::Object(alias.core_parameters.clone()),
                     );
                 }
+                if let Some(prio) = alias.default_priority {
+                    obj.insert(
+                        "default_priority".to_owned(),
+                        serde_json::Value::String(prio.as_str().to_owned()),
+                    );
+                }
                 if let Some(flare_obj) = obj.get_mut("flare").and_then(|f| f.as_object_mut()) {
                     if has_max_conc {
                         flare_obj.insert(
@@ -1662,56 +1683,42 @@ async fn handle_routed_proxy(
     let is_create_response = parts.method == Method::POST && path_str == "/v1/responses";
     let response_item_path = parse_response_item_path(path_str);
     let is_adapter_post = parts.method == Method::POST && is_adapter_endpoint(path_str);
-    let (body_bytes, base_body_rewritten, mut deferred_alias, analysis, adapter_req_info) =
-        if is_adapter_post && !raw_body_bytes.is_empty() {
-            let req_ct = parts
-                .headers
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok());
-            let req_non_identity_enc = parts.headers.get_all(CONTENT_ENCODING).iter().any(|v| {
-                v.to_str()
-                    .map(|enc| !enc.trim().eq_ignore_ascii_case("identity"))
-                    .unwrap_or(true)
-            });
-            let req_is_multipart = req_ct
-                .and_then(|ct| ct.split(';').next())
-                .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"));
-            if req_non_identity_enc {
-                (raw_body_bytes, false, None, None, None)
-            } else if req_is_multipart {
-                let info = extract_adapter_request_info(path_str, req_ct, false, &raw_body_bytes);
-                (raw_body_bytes, false, None, None, info)
-            } else {
-                let (prep, info) =
-                    prepare_adapter_json_request(&raw_body_bytes, &router_cfg.aliases);
-                match prep {
-                    ProxyBodyPrep::Passthrough { analysis } => {
-                        (raw_body_bytes, false, None, analysis, info)
-                    }
-                    ProxyBodyPrep::SingleTarget { body, analysis } => {
-                        (body, true, None, analysis, info)
-                    }
-                    ProxyBodyPrep::MultiTarget {
-                        alias,
-                        deferred_json,
-                        analysis,
-                    } => (
-                        raw_body_bytes,
-                        true,
-                        Some((alias.clone(), deferred_json)),
-                        analysis,
-                        info,
-                    ),
-                }
-            }
-        } else if parts.method == Method::POST && !raw_body_bytes.is_empty() {
-            match prepare_proxy_request(&raw_body_bytes, &router_cfg.aliases, extract_prefix) {
+    let (
+        body_bytes,
+        base_body_rewritten,
+        mut deferred_alias,
+        analysis,
+        adapter_req_info,
+        alias_default_priority,
+    ) = if is_adapter_post && !raw_body_bytes.is_empty() {
+        let req_ct = parts
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+        let req_non_identity_enc = parts.headers.get_all(CONTENT_ENCODING).iter().any(|v| {
+            v.to_str()
+                .map(|enc| !enc.trim().eq_ignore_ascii_case("identity"))
+                .unwrap_or(true)
+        });
+        let req_is_multipart = req_ct
+            .and_then(|ct| ct.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"));
+        if req_non_identity_enc {
+            (raw_body_bytes, false, None, None, None, None)
+        } else if req_is_multipart {
+            let info = extract_adapter_request_info(path_str, req_ct, false, &raw_body_bytes);
+            (raw_body_bytes, false, None, None, info, None)
+        } else {
+            let (prep, info) = prepare_adapter_json_request(&raw_body_bytes, &router_cfg.aliases);
+            match prep {
                 ProxyBodyPrep::Passthrough { analysis } => {
-                    (raw_body_bytes, false, None, analysis, None)
+                    (raw_body_bytes, false, None, analysis, info, None)
                 }
-                ProxyBodyPrep::SingleTarget { body, analysis } => {
-                    (body, true, None, analysis, None)
-                }
+                ProxyBodyPrep::SingleTarget {
+                    body,
+                    analysis,
+                    default_priority,
+                } => (body, true, None, analysis, info, default_priority),
                 ProxyBodyPrep::MultiTarget {
                     alias,
                     deferred_json,
@@ -1721,12 +1728,40 @@ async fn handle_routed_proxy(
                     true,
                     Some((alias.clone(), deferred_json)),
                     analysis,
-                    None,
+                    info,
+                    alias.default_priority,
                 ),
             }
-        } else {
-            (raw_body_bytes, false, None, None, None)
-        };
+        }
+    } else if parts.method == Method::POST && !raw_body_bytes.is_empty() {
+        match prepare_proxy_request(&raw_body_bytes, &router_cfg.aliases, extract_prefix) {
+            ProxyBodyPrep::Passthrough { analysis } => {
+                (raw_body_bytes, false, None, analysis, None, None)
+            }
+            ProxyBodyPrep::SingleTarget {
+                body,
+                analysis,
+                default_priority,
+            } => (body, true, None, analysis, None, default_priority),
+            ProxyBodyPrep::MultiTarget {
+                alias,
+                deferred_json,
+                analysis,
+            } => (
+                raw_body_bytes,
+                true,
+                Some((alias.clone(), deferred_json)),
+                analysis,
+                None,
+                alias.default_priority,
+            ),
+        }
+    } else {
+        (raw_body_bytes, false, None, None, None, None)
+    };
+    let priority = parse_priority_header(&parts.headers)
+        .or(alias_default_priority)
+        .unwrap_or(RequestPriority::Normal);
     let path_and_query = parts
         .uri
         .path_and_query()
@@ -1737,16 +1772,55 @@ async fn handle_routed_proxy(
     let mut exclude_mask = 0u64;
 
     for _ in 0..max_attempts {
-        let Some(mut lease) = (if let Some((resp_id, _)) = response_item_path {
-            state.router.acquire_for_response_id(resp_id, exclude_mask)
+        let mut lease = if let Some((resp_id, _)) = response_item_path {
+            match state.router.acquire_for_response_id_with_priority(
+                resp_id,
+                priority,
+                exclude_mask,
+            ) {
+                Some(l) => l,
+                None => break,
+            }
         } else if let Some(ref adapter_info) = adapter_req_info {
-            state
+            if exclude_mask == 0 {
+                match state
+                    .router
+                    .acquire_for_adapters_or_queue(adapter_info, priority, 0)
+                    .await
+                {
+                    Ok(l) => l,
+                    Err(err) => return queue_error_response(err, &request_id),
+                }
+            } else {
+                match state.router.acquire_for_adapters_with_priority(
+                    adapter_info,
+                    priority,
+                    AcquireMode::Immediate,
+                    exclude_mask,
+                ) {
+                    AcquireOutcome::Admitted(l) => l,
+                    AcquireOutcome::ShouldQueue | AcquireOutcome::NoHealthyBackends => break,
+                }
+            }
+        } else if exclude_mask == 0 {
+            match state
                 .router
-                .acquire_for_adapters(adapter_info, exclude_mask)
+                .acquire_or_queue(analysis.clone(), priority, 0)
+                .await
+            {
+                Ok(l) => l,
+                Err(err) => return queue_error_response(err, &request_id),
+            }
         } else {
-            state.router.acquire(analysis.clone(), exclude_mask)
-        }) else {
-            break;
+            match state.router.acquire_with_priority(
+                analysis.clone(),
+                priority,
+                AcquireMode::Immediate,
+                exclude_mask,
+            ) {
+                AcquireOutcome::Admitted(l) => l,
+                AcquireOutcome::ShouldQueue | AcquireOutcome::NoHealthyBackends => break,
+            }
         };
         exclude_mask |= 1u64 << lease.backend_idx();
 
@@ -1817,6 +1891,7 @@ async fn handle_routed_proxy(
             Ok(up_resp) => {
                 let backend_id = lease.backend().id.clone();
                 let reason_str = lease.reason().as_str();
+                let priority_str = lease.priority().as_str();
                 let (up_parts, up_body) = up_resp.into_parts();
                 if !up_parts.status.is_success() {
                     lease.rollback_optimistic_cohort();
@@ -1828,6 +1903,7 @@ async fn handle_routed_proxy(
                     for (k, v) in &up_parts.headers {
                         if is_stripped_response_header(k, &resp_dynamic_hop)
                             || k.as_str() == HEADER_REQUEST_ID
+                            || k.as_str() == HEADER_PRIORITY
                         {
                             continue;
                         }
@@ -1839,6 +1915,10 @@ async fn handle_routed_proxy(
                     hdrs.insert(
                         HeaderName::from_static(HEADER_ROUTER_REASON),
                         HeaderValue::from_static(reason_str),
+                    );
+                    hdrs.insert(
+                        HeaderName::from_static(HEADER_PRIORITY),
+                        HeaderValue::from_static(priority_str),
                     );
                     if let Ok(hv) = HeaderValue::from_str(&request_id) {
                         hdrs.insert(HeaderName::from_static(HEADER_REQUEST_ID), hv);
@@ -1920,6 +2000,41 @@ async fn handle_routed_proxy(
     )
 }
 
+fn queue_error_response(err: QueueError, request_id: &str) -> Response<ProxyBody> {
+    let mut resp = match err {
+        QueueError::QueueFull => {
+            let mut r = json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "Iris backfill queue is full; retry shortly",
+            );
+            r.headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+            r
+        }
+        QueueError::TimedOut => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "Timed out waiting in Iris backfill queue for an available backend slot",
+        ),
+        QueueError::ShuttingDown => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "Iris is shutting down",
+        ),
+        QueueError::NoHealthyBackends => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "No healthy backends available",
+        ),
+    };
+    if let Ok(hv) = HeaderValue::from_str(request_id) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(HEADER_REQUEST_ID), hv);
+    }
+    resp
+}
+
 pub(crate) fn attach_request_id(
     mut resp: Response<ProxyBody>,
     request_id: &str,
@@ -1953,8 +2068,12 @@ fn is_hop_by_hop(name_lower: &str, dynamic_hop: &HashSet<String>) -> bool {
 fn is_stripped_request_header(name: &HeaderName, dynamic_hop: &HashSet<String>) -> bool {
     let lower = name.as_str();
     // Strip browser Origin / Sec-Fetch-* headers so Helios v0.7.10+ LAN endpoints do not
-    // reject proxied browser OpenAI clients with 403 Forbidden.
-    if *name == HOST || lower == "origin" || lower.starts_with("sec-fetch-") {
+    // reject proxied browser OpenAI clients with 403 Forbidden, and strip internal Iris headers.
+    if *name == HOST
+        || lower == "origin"
+        || lower.starts_with("sec-fetch-")
+        || lower == HEADER_PRIORITY
+    {
         return true;
     }
     is_hop_by_hop(lower, dynamic_hop)

@@ -16,10 +16,10 @@ use tokio::net::TcpStream;
 
 use crate::prefix::{PrefixAnalysis, is_valid_response_id};
 use crate::proxy::{
-    HEADER_REQUEST_ID, HEADER_ROUTER_BACKEND, HEADER_ROUTER_REASON, ProxyBody, ProxyState,
-    attach_request_id, collect_connection_headers,
+    HEADER_PRIORITY, HEADER_REQUEST_ID, HEADER_ROUTER_BACKEND, HEADER_ROUTER_REASON, ProxyBody,
+    ProxyState, attach_request_id, collect_connection_headers, parse_priority_header,
 };
-use crate::router::{RequestLease, Router};
+use crate::router::{AcquireMode, AcquireOutcome, RequestLease, RequestPriority, Router};
 
 /// gRPC service path prefix for HyperFlare's native `flare code` continuation service
 /// (`helios/proto/continuations.proto`).
@@ -377,6 +377,7 @@ fn is_stripped_grpc_request_header(name: &HeaderName, dynamic_hop: &HashSet<Stri
             | "origin"
             | "grpc-accept-encoding"
             | HEADER_REQUEST_ID
+            | HEADER_PRIORITY
             | HEADER_IRIS_MODEL
             | HEADER_IRIS_CONTINUATION_ID
     ) || lower.starts_with("sec-fetch-")
@@ -397,6 +398,7 @@ fn is_stripped_grpc_response_header(name: &HeaderName, dynamic_hop: &HashSet<Str
             | "upgrade"
             | "te"
             | HEADER_REQUEST_ID
+            | HEADER_PRIORITY
             | HEADER_ROUTER_BACKEND
             | HEADER_ROUTER_REASON
     ) {
@@ -873,6 +875,7 @@ fn build_downstream_grpc_response(
     let backend_idx = lease.backend_idx();
     let backend_id = lease.backend().id.clone();
     let reason_str = lease.reason().as_str();
+    let priority_str = lease.priority().as_str();
     let (up_parts, up_body) = upstream_resp.into_parts();
     let resp_dynamic_hop = collect_connection_headers(&up_parts.headers);
 
@@ -906,6 +909,10 @@ fn build_downstream_grpc_response(
         hdrs.insert(
             HeaderName::from_static(HEADER_ROUTER_REASON),
             HeaderValue::from_static(reason_str),
+        );
+        hdrs.insert(
+            HeaderName::from_static(HEADER_PRIORITY),
+            HeaderValue::from_static(priority_str),
         );
         if let Ok(hv) = HeaderValue::from_str(request_id) {
             hdrs.insert(HeaderName::from_static(HEADER_REQUEST_ID), hv);
@@ -965,15 +972,17 @@ fn acquire_grpc_lease(
     rpc: ContinuationRpc,
     pinned_id: Option<&str>,
     requested_model: Option<&str>,
+    priority: RequestPriority,
     exclude_mask: u64,
     request_id: &str,
 ) -> Result<RequestLease, Box<Response<ProxyBody>>> {
     if let Some(cid) = pinned_id {
-        if let Some(lease) =
-            state
-                .router
-                .acquire_for_continuation_id(cid, rpc.allows_draining_pin(), exclude_mask)
-        {
+        if let Some(lease) = state.router.acquire_for_continuation_id_with_priority(
+            cid,
+            rpc.allows_draining_pin(),
+            priority,
+            exclude_mask,
+        ) {
             return Ok(lease);
         }
         // If this pin exists in the table, its owning replica is currently draining/unhealthy/excluded.
@@ -998,13 +1007,21 @@ fn acquire_grpc_lease(
         model: Some(m.to_owned()),
         ..Default::default()
     });
-    state.router.acquire(analysis, exclude_mask).ok_or_else(|| {
-        Box::new(grpc_error_response(
-            GRPC_STATUS_UNAVAILABLE,
-            "no healthy backends available",
-            request_id,
-        ))
-    })
+    match state.router.acquire_with_priority(
+        analysis,
+        priority,
+        AcquireMode::Immediate,
+        exclude_mask,
+    ) {
+        AcquireOutcome::Admitted(lease) => Ok(lease),
+        AcquireOutcome::ShouldQueue | AcquireOutcome::NoHealthyBackends => {
+            Err(Box::new(grpc_error_response(
+                GRPC_STATUS_UNAVAILABLE,
+                "no healthy backends available",
+                request_id,
+            )))
+        }
+    }
 }
 
 /// Handle `flare.continuations.v1.ContinuationService` HTTP/2 (`h2c`) gRPC RPCs.
@@ -1047,6 +1064,18 @@ pub async fn handle_continuations_grpc(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let alias_priority = requested_model.and_then(|m| {
+        state
+            .router
+            .config()
+            .aliases
+            .iter()
+            .find(|a| a.alias == m)
+            .and_then(|a| a.default_priority)
+    });
+    let priority = parse_priority_header(&parts.headers)
+        .or(alias_priority)
+        .unwrap_or(RequestPriority::Normal);
     let explicit_continuation_id = match parts.headers.get(HEADER_IRIS_CONTINUATION_ID) {
         Some(v) => {
             let Ok(raw) = v.to_str() else {
@@ -1143,6 +1172,7 @@ pub async fn handle_continuations_grpc(
                 rpc,
                 pinned_id.as_deref(),
                 requested_model,
+                priority,
                 exclude_mask,
                 &request_id,
             ) {
@@ -1323,6 +1353,7 @@ pub async fn handle_continuations_grpc(
             rpc,
             pinned_id.as_deref(),
             requested_model,
+            priority,
             exclude_mask,
             &request_id,
         ) {

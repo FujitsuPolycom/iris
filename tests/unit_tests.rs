@@ -2326,6 +2326,9 @@ fn json_config_validation_and_tier1_live_reload_preserves_lru_and_drain() {
             prefill_busy_threshold: 2048,
             max_prefix_imbalance: Some(3),
             unhealthy_threshold: 4,
+            max_queue_depth: 0,
+            queue_timeout_ms: 60_000,
+            soft_cap_wait_ms: 15_000,
             aliases: vec![parse_model_alias("v2=Model-V2").unwrap()],
             backends: vec![
                 BackendReloadSpec {
@@ -2333,12 +2336,16 @@ fn json_config_validation_and_tier1_live_reload_preserves_lru_and_drain() {
                     url: "http://127.0.0.1:9001".to_owned(),
                     weight: 2.0,
                     draining: None,
+                    reserve: None,
+                    soft_cap: None,
                 },
                 BackendReloadSpec {
                     id: "bulk-0".to_owned(),
                     url: "http://127.0.0.1:9002".to_owned(),
                     weight: 4.0,
                     draining: None,
+                    reserve: None,
+                    soft_cap: None,
                 },
             ],
         })
@@ -2365,6 +2372,9 @@ fn json_config_validation_and_tier1_live_reload_preserves_lru_and_drain() {
         prefill_busy_threshold: 1024,
         max_prefix_imbalance: None,
         unhealthy_threshold: 3,
+        max_queue_depth: 0,
+        queue_timeout_ms: 60_000,
+        soft_cap_wait_ms: 15_000,
         aliases: vec![],
         backends: vec![
             BackendReloadSpec {
@@ -2372,12 +2382,16 @@ fn json_config_validation_and_tier1_live_reload_preserves_lru_and_drain() {
                 url: "http://127.0.0.1:9999".to_owned(),
                 weight: 1.0,
                 draining: None,
+                reserve: None,
+                soft_cap: None,
             },
             BackendReloadSpec {
                 id: "bulk-0".to_owned(),
                 url: "http://127.0.0.1:9002".to_owned(),
                 weight: 1.0,
                 draining: None,
+                reserve: None,
+                soft_cap: None,
             },
         ],
     });
@@ -2491,6 +2505,9 @@ fn config_validation_fallbacks_token_file_and_sub_millisecond_ttft() {
         max_prefix_imbalance: Some(4),
         prefill_busy_threshold: Some(2048),
         unhealthy_threshold: Some(5),
+        max_queue_depth: None,
+        queue_timeout_ms: None,
+        soft_cap_wait_ms: None,
         aliases: Some(vec![parse_model_alias("cli-alias=Model-A").unwrap()]),
     };
     let reload = minimal.to_router_reload(&fallbacks).unwrap();
@@ -2957,6 +2974,8 @@ fn request_id_resolution_preserves_valid_and_replaces_invalid() {
             url: "http://192.0.2.1:8000/".to_owned(),
             weight: 1.0,
             draining: false,
+            reserve: 0,
+            soft_cap: 0,
         }],
         RouterConfig::default(),
     )
@@ -2969,6 +2988,8 @@ fn request_id_resolution_preserves_valid_and_replaces_invalid() {
             url: "192.0.2.1:8000".to_owned(),
             weight: 1.0,
             draining: false,
+            reserve: 0,
+            soft_cap: 0,
         }],
         RouterConfig::default(),
     );

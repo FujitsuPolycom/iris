@@ -15,7 +15,10 @@ use iris::proxy::{
     DEFAULT_MAX_BODY_BYTES, DEFAULT_SHUTDOWN_TIMEOUT_MS, ProxyConfig, ProxyState, serve_with_admin,
     validate_admin_bind,
 };
-use iris::router::{Router, RouterConfig, RoutingPolicy, parse_backend_spec, parse_model_alias};
+use iris::router::{
+    DEFAULT_MAX_QUEUE_DEPTH, DEFAULT_QUEUE_TIMEOUT_MS, DEFAULT_SOFT_CAP_WAIT_MS, Router,
+    RouterConfig, RoutingPolicy, parse_backend_spec, parse_model_alias,
+};
 
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8050";
 
@@ -47,11 +50,11 @@ struct Cli {
     #[arg(long)]
     admin_token_file: Option<PathBuf>,
 
-    /// Upstream backend URL (`http://host:port` or `name=http://host:port[,weight=W][,draining=true]`). Repeatable.
+    /// Upstream backend URL (`http://host:port` or `name=http://host:port[,weight=W][,draining=true][,reserve=N][,soft_cap=N]`). Repeatable.
     #[arg(long = "backend")]
     backends: Vec<String>,
 
-    /// Short model alias (`ALIAS=TARGET1[|TARGET2|*][?k1=v1,k2=v2]`) with optional default `core_parameters`. Repeatable.
+    /// Short model alias (`ALIAS=TARGET1[|TARGET2|*][?k1=v1,iris_priority=high|normal|low]`) with optional default `core_parameters` and priority. Repeatable.
     #[arg(long = "alias")]
     aliases: Vec<String>,
 
@@ -94,6 +97,18 @@ struct Cli {
     /// Consecutive failed background health polls before marking a backend unhealthy (default: 3).
     #[arg(long)]
     unhealthy_threshold: Option<u32>,
+
+    /// Maximum requests held in the Iris priority backfill queue when fast slots are full/reserved and slow tiers hit `soft_cap` (0 disables queuing; default: 0).
+    #[arg(long)]
+    max_queue_depth: Option<usize>,
+
+    /// Maximum time a request may wait in the backfill queue before returning HTTP 503 (default: 60000 ms).
+    #[arg(long)]
+    queue_timeout_ms: Option<u64>,
+
+    /// Wait duration before a queued request may burst above a backend's `soft_cap` into remaining physical slots (0 disables bursting; default: 15000 ms).
+    #[arg(long)]
+    soft_cap_wait_ms: Option<u64>,
 }
 
 #[cfg(feature = "tui")]
@@ -361,6 +376,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_prefix_imbalance: cli.max_prefix_imbalance,
         prefill_busy_threshold: cli.prefill_busy_threshold,
         unhealthy_threshold: cli.unhealthy_threshold,
+        max_queue_depth: cli.max_queue_depth,
+        queue_timeout_ms: cli.queue_timeout_ms,
+        soft_cap_wait_ms: cli.soft_cap_wait_ms,
         aliases: cli_aliases_fallback,
     };
 
@@ -404,6 +422,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unhealthy_threshold
         .or_else(|| file_cfg.as_ref().and_then(|fc| fc.unhealthy_threshold))
         .unwrap_or(3);
+    let max_queue_depth = cli
+        .max_queue_depth
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.max_queue_depth))
+        .unwrap_or(DEFAULT_MAX_QUEUE_DEPTH);
+    let queue_timeout_ms = cli
+        .queue_timeout_ms
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.queue_timeout_ms))
+        .unwrap_or(DEFAULT_QUEUE_TIMEOUT_MS);
+    let soft_cap_wait_ms = cli
+        .soft_cap_wait_ms
+        .or_else(|| file_cfg.as_ref().and_then(|fc| fc.soft_cap_wait_ms))
+        .unwrap_or(DEFAULT_SOFT_CAP_WAIT_MS);
 
     let router_cfg = RouterConfig {
         policy,
@@ -412,6 +442,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         prefix_lru_entries,
         unhealthy_threshold,
         max_prefix_imbalance,
+        max_queue_depth,
+        queue_timeout_ms,
+        soft_cap_wait_ms,
         aliases,
     };
     let router = Router::new(specs, router_cfg)?;
@@ -448,8 +481,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .backends()
         .iter()
         .map(|b| {
-            let drn = if b.is_draining() { ",draining" } else { "" };
-            format!("{}={} (w={}{drn})", b.id, b.url, b.weight())
+            let mut attrs = format!("w={}", b.weight());
+            if b.reserve() > 0 {
+                attrs.push_str(&format!(",rsv={}", b.reserve()));
+            }
+            if b.soft_cap() > 0 {
+                attrs.push_str(&format!(",cap={}", b.soft_cap()));
+            }
+            if b.is_draining() {
+                attrs.push_str(",draining");
+            }
+            format!("{}={} ({attrs})", b.id, b.url)
         })
         .collect();
     let cfg_now = state.router.config();
@@ -460,13 +502,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (None, false) => String::new(),
     };
     eprintln!(
-        "iris listening on http://{bound}{admin_info} policy={} shared_selene={} max_prefix_imbalance={} prefill_busy_threshold={} lru={} aliases={} shutdown_timeout_ms={} backends=[{}]",
+        "iris listening on http://{bound}{admin_info} policy={} shared_selene={} max_prefix_imbalance={} prefill_busy_threshold={} lru={} aliases={} queue_depth={} shutdown_timeout_ms={} backends=[{}]",
         cfg_now.policy.as_str(),
         cfg_now.shared_selene,
         cfg_now.effective_max_prefix_imbalance(),
         cfg_now.prefill_busy_threshold,
         cfg_now.prefix_lru_entries,
         cfg_now.aliases.len(),
+        cfg_now.max_queue_depth,
         shutdown_timeout_ms,
         backend_summary.join(", "),
     );
@@ -611,14 +654,20 @@ mod tests {
             "--shutdown-timeout-ms",
             "15000",
             "--backend",
-            "pair0=http://127.0.0.1:8053,weight=5",
+            "pair0=http://127.0.0.1:8053,weight=5,reserve=2",
             "--backend",
-            "pair1=http://127.0.0.1:8054,weight=1,draining=true",
+            "pair1=http://127.0.0.1:8054,weight=1,draining=true,soft_cap=8",
             "--policy",
             "soft-pd",
             "--shared-selene",
+            "--max-queue-depth",
+            "64",
+            "--queue-timeout-ms",
+            "45000",
+            "--soft-cap-wait-ms",
+            "10000",
             "--alias",
-            "fast=Model-A|Model-B",
+            "fast=Model-A|Model-B?iris_priority=high",
         ])
         .expect("server CLI should parse");
 
@@ -629,7 +678,10 @@ mod tests {
         assert_eq!(cli.shutdown_timeout_ms, Some(15_000));
         assert_eq!(cli.backends.len(), 2);
         assert!(cli.shared_selene);
-        assert_eq!(cli.aliases, vec!["fast=Model-A|Model-B"]);
+        assert_eq!(cli.max_queue_depth, Some(64));
+        assert_eq!(cli.queue_timeout_ms, Some(45_000));
+        assert_eq!(cli.soft_cap_wait_ms, Some(10_000));
+        assert_eq!(cli.aliases, vec!["fast=Model-A|Model-B?iris_priority=high"]);
     }
 
     #[test]

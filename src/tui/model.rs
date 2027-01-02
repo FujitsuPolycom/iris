@@ -17,7 +17,7 @@ use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::{FlareMetrics, HealthState, HttpClient};
-use crate::router::{TtftSummary, validate_backend_id};
+use crate::router::{BackfillQueueStatus, TtftSummary, validate_backend_id};
 
 pub const DEFAULT_TOP_URL: &str = "http://127.0.0.1:8052";
 pub const DEFAULT_INTERVAL_MS: u64 = 250;
@@ -509,6 +509,10 @@ pub struct StatusSnapshot {
     pub total_adapter_cohort_hits: u64,
     pub prefix_hit_rate: f64,
     pub total_soft_pd_steers: u64,
+    pub total_priority_high: u64,
+    pub total_priority_normal: u64,
+    pub total_priority_low: u64,
+    pub backfill_queue: BackfillQueueStatus,
     pub ttft: Option<TtftSummary>,
     pub aliases: Vec<AliasStatus>,
     pub backends: Vec<BackendStatus>,
@@ -544,6 +548,8 @@ pub struct BackendStatus {
     pub url: String,
     #[serde(default = "default_weight")]
     pub weight: f64,
+    pub reserve: usize,
+    pub soft_cap: usize,
     pub health: HealthState,
     pub draining: bool,
     pub inflight_requests: usize,
@@ -583,6 +589,8 @@ impl Default for BackendStatus {
             id: String::new(),
             url: String::new(),
             weight: 1.0,
+            reserve: 0,
+            soft_cap: 0,
             health: HealthState::Unhealthy,
             draining: false,
             inflight_requests: 0,

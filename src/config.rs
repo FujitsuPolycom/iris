@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::router::{
-    BackendReloadSpec, BackendSpec, ModelAlias, RouterReload, RoutingPolicy, validate_backend_id,
-    validate_backend_url,
+    BackendReloadSpec, BackendSpec, DEFAULT_MAX_QUEUE_DEPTH, DEFAULT_QUEUE_TIMEOUT_MS,
+    DEFAULT_SOFT_CAP_WAIT_MS, ModelAlias, RequestPriority, RouterReload, RoutingPolicy,
+    validate_backend_id, validate_backend_url,
 };
 
 fn default_backend_weight() -> f64 {
@@ -21,6 +22,9 @@ pub struct ReloadFallbacks {
     pub max_prefix_imbalance: Option<u64>,
     pub prefill_busy_threshold: Option<u64>,
     pub unhealthy_threshold: Option<u32>,
+    pub max_queue_depth: Option<usize>,
+    pub queue_timeout_ms: Option<u64>,
+    pub soft_cap_wait_ms: Option<u64>,
     pub aliases: Option<Vec<ModelAlias>>,
 }
 
@@ -56,6 +60,12 @@ pub struct IrisFileConfig {
     #[serde(default)]
     pub unhealthy_threshold: Option<u32>,
     #[serde(default)]
+    pub max_queue_depth: Option<usize>,
+    #[serde(default)]
+    pub queue_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub soft_cap_wait_ms: Option<u64>,
+    #[serde(default)]
     pub backends: Vec<BackendFileConfig>,
     #[serde(default)]
     pub aliases: Option<Vec<AliasFileConfig>>,
@@ -72,6 +82,10 @@ pub struct BackendFileConfig {
     pub weight: f64,
     #[serde(default)]
     pub draining: Option<bool>,
+    #[serde(default)]
+    pub reserve: usize,
+    #[serde(default)]
+    pub soft_cap: usize,
 }
 
 /// Declarative model alias entry inside [`IrisFileConfig`].
@@ -83,6 +97,8 @@ pub struct AliasFileConfig {
     pub target: Option<String>,
     #[serde(default)]
     pub targets: Option<Vec<String>>,
+    #[serde(default)]
+    pub priority: Option<RequestPriority>,
     #[serde(default)]
     pub core_parameters: serde_json::Map<String, serde_json::Value>,
 }
@@ -120,6 +136,9 @@ impl IrisFileConfig {
         }
         if self.unhealthy_threshold == Some(0) {
             return Err("unhealthy_threshold must be > 0".to_owned());
+        }
+        if self.queue_timeout_ms == Some(0) {
+            return Err("queue_timeout_ms must be > 0".to_owned());
         }
         Ok(())
     }
@@ -163,6 +182,8 @@ impl IrisFileConfig {
                 url,
                 weight: b.weight,
                 draining: b.draining.unwrap_or(false),
+                reserve: b.reserve,
+                soft_cap: b.soft_cap,
             });
         }
         Ok(out)
@@ -184,6 +205,8 @@ impl IrisFileConfig {
                 url,
                 weight: b.weight,
                 draining: b.draining,
+                reserve: Some(b.reserve),
+                soft_cap: Some(b.soft_cap),
             });
         }
         Ok(out)
@@ -244,12 +267,18 @@ impl IrisFileConfig {
                     "alias '{alias}': wildcard '*' cannot be combined with explicit targets"
                 ));
             }
+            if a.core_parameters.contains_key("iris_priority") {
+                return Err(format!(
+                    "alias '{alias}': use top-level 'priority' instead of 'core_parameters.iris_priority'"
+                ));
+            }
             let target_model = target_models[0].clone();
             out.push(ModelAlias {
                 alias: alias.to_owned(),
                 target_model,
                 target_models,
                 core_parameters: a.core_parameters.clone(),
+                default_priority: a.priority,
             });
         }
         Ok(out)
@@ -281,6 +310,18 @@ impl IrisFileConfig {
                 .unhealthy_threshold
                 .or(fallbacks.unhealthy_threshold)
                 .unwrap_or(3),
+            max_queue_depth: self
+                .max_queue_depth
+                .or(fallbacks.max_queue_depth)
+                .unwrap_or(DEFAULT_MAX_QUEUE_DEPTH),
+            queue_timeout_ms: self
+                .queue_timeout_ms
+                .or(fallbacks.queue_timeout_ms)
+                .unwrap_or(DEFAULT_QUEUE_TIMEOUT_MS),
+            soft_cap_wait_ms: self
+                .soft_cap_wait_ms
+                .or(fallbacks.soft_cap_wait_ms)
+                .unwrap_or(DEFAULT_SOFT_CAP_WAIT_MS),
             aliases,
             backends,
         })

@@ -2324,6 +2324,7 @@ pub async fn poll_backend_once_with_router(
 
     let scrape_seq = backend.telemetry.begin_scrape();
     let comp_before = backend.telemetry.completions_total();
+    let prev_snap = router.map(|_| backend.telemetry.snapshot());
     if let Some((status, body)) = http_get_bytes(client, &metrics_url, "*/*", probe_timeout).await
         && status.is_success()
     {
@@ -2345,6 +2346,43 @@ pub async fn poll_backend_once_with_router(
                 {
                     r.on_backend_restarted(backend.index);
                 }
+                if let Some(r) = router
+                    && r.backfill_queue_depth() > 0
+                    && !backend.is_draining()
+                    && backend.telemetry.health() == HealthState::Healthy
+                {
+                    let wake_slots = if transitioned {
+                        (parsed.free_request_slots as usize).max(1)
+                    } else if let Some(ref prev) = prev_snap {
+                        let cur_ext = backend.telemetry.snapshot().external_active_requests;
+                        let ext_freed =
+                            prev.external_active_requests.saturating_sub(cur_ext) as usize;
+                        let slot_unblocked =
+                            if prev.flare.scraped && prev.flare.free_request_slots == 0 {
+                                parsed.free_request_slots as usize
+                            } else {
+                                0
+                            };
+                        let http_unblocked = if prev.flare.scraped
+                            && prev.flare.http_request_capacity > 0
+                            && prev.flare.http_inflight_requests >= prev.flare.http_request_capacity
+                            && parsed.http_request_capacity > 0
+                        {
+                            parsed
+                                .http_request_capacity
+                                .saturating_sub(parsed.http_inflight_requests)
+                                as usize
+                        } else {
+                            0
+                        };
+                        ext_freed.max(slot_unblocked).max(http_unblocked)
+                    } else {
+                        0
+                    };
+                    if wake_slots > 0 {
+                        r.notify_slots_available(wake_slots);
+                    }
+                }
             }
             metrics_ok = true;
         }
@@ -2363,7 +2401,14 @@ pub async fn poll_backend_once_with_router(
                 backend.telemetry.update_models(json);
             }
             if !metrics_ok {
-                backend.telemetry.mark_generic_healthy();
+                let became_healthy = backend.telemetry.mark_generic_healthy();
+                if became_healthy
+                    && let Some(r) = router
+                    && r.backfill_queue_depth() > 0
+                    && !backend.is_draining()
+                {
+                    r.notify_slots_available(usize::MAX);
+                }
             }
             models_ok = true;
         }
@@ -2408,7 +2453,14 @@ pub async fn poll_backend_once_with_router(
         if let Some((status, _)) = http_get_bytes(client, &health_url, "*/*", probe_timeout).await
             && status.is_success()
         {
-            backend.telemetry.mark_generic_healthy();
+            let became_healthy = backend.telemetry.mark_generic_healthy();
+            if became_healthy
+                && let Some(r) = router
+                && r.backfill_queue_depth() > 0
+                && !backend.is_draining()
+            {
+                r.notify_slots_available(usize::MAX);
+            }
             return;
         }
         backend.telemetry.record_poll_failure(unhealthy_threshold);
